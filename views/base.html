@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{TITLE}}</title>
+  <link rel="stylesheet" href="{{PANEL_CSS}}">
+</head>
+<body>
+  <div id="root"></div>
+  <noscript>
+    <div style="max-width: 420px; margin: 40px auto; padding: 16px; border: 1px solid #d1d5db; background: #ffffff; font-family: Arial, sans-serif;">
+      JavaScript precisa estar habilitado para usar a interface completa do painel.
+    </div>
+  </noscript>
+  <script>
+    window.__PANEL_STATE__ = {{INITIAL_STATE}};
+  </script>
+  <script src="{{APP_JS}}" defer></script>
+</body>
+</html>

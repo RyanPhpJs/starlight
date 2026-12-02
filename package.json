@@ -1,0 +1,50 @@
+{
+  "name": "vps-panel",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build:client": "node scripts/build-client.mjs",
+    "build:lsp": "node scripts/build-lsp-bundles.mjs",
+    "start": "node scripts/build-client.mjs && node scripts/build-lsp-bundles.mjs && tsx index.ts",
+    "dev": "REBUILD=1 tsx watch index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.0",
+    "@app/router": "file:./libs/router",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "dockerode": "^5.0.1",
+    "express": "^5.3.0",
+    "express-session": "^1.19.0",
+    "lmdb": "^3.5.11",
+    "monaco-editor": "^0.45.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tm-grammars": "^1.32.22",
+    "tsx": "^4.23.15",
+    "vscode-langservers-extracted": "^4.10.0",
+    "vscode-languageclient": "file:./libs/vscode-languageclient",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.0",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/dockerode": "^4.0.2",
+    "@types/express": "^5.0.6",
+    "@types/express-session": "^1.19.0",
+    "@types/node": "^26.6.11",
+    "@types/react": "^18.3.32",
+    "@types/react-dom": "^18.3.7",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
+    "esbuild-sass-plugin": "^3.7.0",
+    "sass": "^1.108.2",
+    "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "lmdb@3.5.11": true
+  }
+}

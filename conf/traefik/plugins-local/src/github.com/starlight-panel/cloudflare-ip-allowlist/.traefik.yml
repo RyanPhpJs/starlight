@@ -1,0 +1,9 @@
+displayName: Starlight Cloudflare IP AllowList
+type: middleware
+import: github.com/starlight-panel/cloudflare-ip-allowlist
+summary: Valida se a requisição veio dos IPs oficiais da Cloudflare (api.cloudflare.com/client/v4/ips) e filtra o IP real do cliente (CF-Connecting-IP) contra a lista de IPs/CIDRs permitidos.
+testData:
+  sourceRange: "127.0.0.1/32"
+  cloudflareApiUrl: "https://api.cloudflare.com/client/v4/ips"
+  refreshIntervalSeconds: 3600
+  rejectStatusCode: 403

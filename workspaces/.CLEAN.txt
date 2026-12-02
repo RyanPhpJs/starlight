@@ -1,0 +1,1 @@
+Pasta reservada para workspaces de usuários (ignorados pelo Git).

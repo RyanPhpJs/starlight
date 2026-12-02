@@ -1,0 +1,1 @@
+Pasta reservada para bundles LSP gerados no build/inicialização (ignorados pelo Git).

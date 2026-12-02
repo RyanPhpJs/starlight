@@ -1,0 +1,45 @@
+# Dependências
+node_modules/
+
+# Bancos de dados LMDB e caches locais (mantém apenas .CLEAN.txt na pasta db/)
+*.lmdb
+*.lmdb-lock
+session.lmdb*
+db/*
+!db/.CLEAN.txt
+
+# Credenciais, segredos e certificados SSL privados
+conf/panel.json
+conf/panel.json.tmp.*
+conf/ssl/*
+!conf/ssl/.CLEAN.txt
+
+# Configurações dinâmicas geradas em runtime pelo Traefik
+# (conf/traefik/plugins-local/ permanece rastreado no repositório!)
+conf/traefik/dynamic/*
+!conf/traefik/dynamic/.CLEAN.txt
+
+# Dados de usuários, backups e bundles gerados em runtime
+workspaces/*
+!workspaces/.CLEAN.txt
+data/backups/*
+!data/backups/.CLEAN.txt
+data/lsp/*
+!data/lsp/.CLEAN.txt
+
+# Assets compilados do frontend (gerados no build / Dockerfile)
+public/assets/*
+!public/assets/.CLEAN.txt
+
+# Ambiente, segredos, instruções de IA, logs e arquivos temporários
+.git_token
+ia.md
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.env
+.env.*
+*.log
+.DS_Store
+ctd.json
+ctd2.json

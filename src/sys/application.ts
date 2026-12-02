@@ -1,0 +1,264 @@
+import crypto from "crypto";
+import fs from "fs";
+import https from "https";
+import express, { Router } from "express";
+import session from "express-session";
+import { createAuthRouter } from "../../app/routes/auth.routes";
+import { createPanelRouter } from "../../app/routes/panel.routes";
+import { loadServerConfig, PUBLIC_DIR, ROOT_DIR } from "./config";
+import { readdir } from "fs/promises";
+import { join } from "path";
+import { ensurePanelPasswordHashed, requireAuthApi } from "./auth";
+import { startAppServicesCronScheduler } from "./appServices";
+import { attachIdeAcpWebSocketServer } from "./ideAcp";
+import { attachIdeTerminalWebSocketServer } from "./ideTerminal";
+import { attachLspWebSocketServer } from "./lspManager";
+import { shutdownAllSubprocesses } from "./processManager";
+import { open } from "lmdb";
+
+export class Application {
+  private app: express.Application;
+  private server: https.Server | null = null;
+  private sessionMiddleware!: express.RequestHandler;
+  private port: number;
+  private sslKeyPath: string;
+  private sslCertPath: string;
+
+  constructor() {
+    const serverConfig = loadServerConfig();
+    this.port = serverConfig.port;
+    this.sslKeyPath = serverConfig.sslKeyPath;
+    this.sslCertPath = serverConfig.sslCertPath;
+    this.app = express();
+
+    this.configureMiddlewares(serverConfig.sessionSecret);
+    this.loadRoutes();
+  }
+
+  private configureMiddlewares(configuredSecret?: string): void {
+    const sessionSecret = configuredSecret || crypto.randomBytes(32).toString("hex");
+
+    this.app.disable("x-powered-by");
+    this.app.use(express.json());
+    this.app.use(express.urlencoded({ extended: false }));
+
+    const sessionDbDir = join(ROOT_DIR, "db");
+    fs.mkdirSync(sessionDbDir, { recursive: true });
+    const db = open(join(sessionDbDir, "session.lmdb"), {
+      compression: true,
+    });
+    class LmdbStore extends session.Store {
+      get(sid: any, callback: any){
+        try {
+          const record = db.get(sid);
+          if(record.expires && record.expires <= Date.now()) {
+            this.destroy(sid, () => callback(null, null))
+          }
+          callback(null, record.session)
+        } catch (err) {
+          callback(err);
+        }
+      }
+      set(sid: any, sess: any, callback: any){
+        try {
+          const maxAge = sess.cookie?.maxAge;
+          const expires = typeof maxAge === 'number' ? Date.now() + maxAge : null;
+          db.put(sid, { session: sess, expires })
+            .then(() => callback(null))
+            .catch((err) => callback(err))
+        } catch (err) {
+          callback(err);
+        }
+      }
+      destroy(sid: any, callback: any){
+        db.remove(sid)
+          .then(() => callback && callback(null))
+          .catch((err) => callback && callback(err))
+      }
+
+      touch(sid: any, sess: any, callback: any) {
+        this.set(sid, sess, callback);
+      }
+    }
+
+    this.sessionMiddleware = session({
+      name: "starlight_sess_id",
+      secret: sessionSecret,
+      resave: true,
+      saveUninitialized: false,
+      cookie: {
+        httpOnly: true,
+        sameSite: "lax",
+        secure: true,
+        maxAge: 1000 * 60 * 60 * 12,
+      },
+      store: new LmdbStore(),
+    });
+    this.app.use(this.sessionMiddleware);
+
+    this.app.use(
+      "/vendor/monaco",
+      express.static(join(ROOT_DIR, "node_modules", "monaco-editor", "min"), {
+        setHeaders: (res) => {
+          res.setHeader("Cache-Control", "public, max-age=86400");
+        },
+      })
+    );
+
+    this.app.use(
+      "/vendor/onig",
+      express.static(join(ROOT_DIR, "node_modules", "vscode-oniguruma", "release"), {
+        setHeaders: (res, filePath) => {
+          res.setHeader("Cache-Control", "public, max-age=86400");
+          if (filePath.endsWith(".wasm")) {
+            res.setHeader("Content-Type", "application/wasm");
+          }
+        },
+      })
+    );
+
+    this.app.use(
+      "/vendor/grammars",
+      express.static(join(ROOT_DIR, "node_modules", "tm-grammars", "grammars"), {
+        setHeaders: (res) => {
+          res.setHeader("Cache-Control", "public, max-age=86400");
+        },
+      })
+    );
+
+    this.app.use(
+      express.static(PUBLIC_DIR, {
+        setHeaders: (res, filePath) => {
+          if (/\.[a-f0-9]{8}\.(js|css)$/i.test(filePath)) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          } else {
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        },
+      })
+    );
+  }
+
+  private loadRoutes(): void {
+    this.app.use(createAuthRouter());
+
+  }
+
+  private loadTlsOptions(): https.ServerOptions {
+    if (!fs.existsSync(this.sslKeyPath)) {
+      throw new Error(
+        `Chave privada SSL não encontrada em ${this.sslKeyPath}. Configure SSL_KEY em conf/panel.json.`
+      );
+    }
+    if (!fs.existsSync(this.sslCertPath)) {
+      throw new Error(
+        `Certificado SSL não encontrado em ${this.sslCertPath}. Configure SSL_CERT em conf/panel.json.`
+      );
+    }
+
+    return {
+      key: fs.readFileSync(this.sslKeyPath),
+      cert: fs.readFileSync(this.sslCertPath),
+    };
+  }
+
+  public getApp(): express.Application {
+    return this.app;
+  }
+
+  public async start(portOverride?: number): Promise<https.Server> {
+    await ensurePanelPasswordHashed().catch((err) => {
+      console.error("[auth] Aviso ao migrar senha para Argon2id:", err);
+    });
+    const listenPort = portOverride ?? this.port;
+    const tlsOptions = this.loadTlsOptions();
+    const server = https.createServer(tlsOptions, this.app);
+    this.server = server;
+    const route = Router();
+
+
+    const apiFiles: string[] = [];
+    for await (const filename of list('app/api/', '')) {
+      apiFiles.push(filename);
+    }
+
+    // Registra rotas estáticas antes de rotas parametrizadas ([id]) e catch-all ([...slug])
+    apiFiles.sort((a, b) => {
+      const score = (name: string) => {
+        if (name.includes("[...")) return 2;
+        if (name.includes("[")) return 1;
+        return 0;
+      };
+      const diff = score(a) - score(b);
+      return diff !== 0 ? diff : a.localeCompare(b);
+    });
+
+    for (const filename of apiFiles) {
+      const file = filename.split(".");
+      file.pop();
+      const apiRoutePath = "/" + file.join(".").replace(/\[(\.\.\.)?([^\]]+)\]/g, (m, m1, m2) => {
+        if(m1) return "*" + m2;
+        else return ":" + m2;
+      }).replace(/\/index$/, "");
+
+      const imp = await import("../../app/api/" + file.join("."));
+      if(typeof imp?.default === "function") route.all(apiRoutePath, imp.default);
+      if(typeof imp?.get === "function") route.get(apiRoutePath, imp.get);
+      if(typeof imp?.post === "function") route.post(apiRoutePath, imp.post);
+      if(typeof imp?.put === "function") route.put(apiRoutePath, imp.put);
+      if(typeof imp?.delete === "function") route.delete(apiRoutePath, imp.delete);
+      if(typeof imp?.head === "function") route.head(apiRoutePath, imp.head);
+    }
+
+    this.app.use('/api', requireAuthApi, route);
+    this.app.use(createPanelRouter());
+
+    attachLspWebSocketServer(server, this.sessionMiddleware);
+    attachIdeTerminalWebSocketServer(server, this.sessionMiddleware);
+    attachIdeAcpWebSocketServer(server, this.sessionMiddleware);
+    startAppServicesCronScheduler();
+
+    return server.listen(listenPort, () => {
+      console.log(`[panel] Servidor Express HTTPS rodando em https://localhost:${listenPort}`);
+    });
+  }
+
+  public async stop(): Promise<void> {
+    const activeServer = this.server;
+    this.server = null;
+
+    if (activeServer) {
+      await new Promise<void>((resolve) => {
+        const done = () => resolve();
+        try {
+          activeServer.close(done);
+          if (typeof activeServer.closeIdleConnections === "function") {
+            activeServer.closeIdleConnections();
+          }
+          if (typeof activeServer.closeAllConnections === "function") {
+            activeServer.closeAllConnections();
+          }
+        } catch {
+          resolve();
+        }
+        setTimeout(resolve, 400).unref();
+      });
+    }
+
+    await shutdownAllSubprocesses(500);
+  }
+}
+
+async function* list(basePath: string, relativePath: string = ""): AsyncGenerator<string> {
+  const fullPath = join(basePath, relativePath);
+
+  for (const file of await readdir(fullPath, { withFileTypes: true })) {
+    const nextRelative = join(relativePath, file.name);
+
+    if (file.isDirectory()) {
+      yield* list(basePath, nextRelative);
+    } else if (file.isFile()) {
+      yield nextRelative;
+    }
+  }
+}

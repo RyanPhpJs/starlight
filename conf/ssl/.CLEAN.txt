@@ -1,0 +1,1 @@
+Pasta reservada para certificados SSL do Starlight Panel (ignorados pelo Git).

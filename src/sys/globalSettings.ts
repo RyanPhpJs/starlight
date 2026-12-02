@@ -1,0 +1,487 @@
+import { RouteError } from "@app/router";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { open, type RootDatabase } from "lmdb";
+import {
+  ensurePanelPasswordHashed,
+  hashPasswordArgon2,
+  verifyCredentials,
+} from "./auth";
+import { loadPanelCredentials, ROOT_DIR, savePanelCredentials } from "./config";
+import { generateUuidV7Compact } from "./workspaces";
+
+export const SETTINGS_DB_PATH = path.join(ROOT_DIR, "db", "settings.lmdb");
+export const DEFAULT_LOCAL_BACKUPS_DIR =
+  process.env.STARLIGHT_BACKUPS_DIR?.trim() ||
+  (process.env.STARLIGHT_DATA_DIR?.trim()
+    ? path.join(process.env.STARLIGHT_DATA_DIR.trim(), "backups")
+    : path.join(ROOT_DIR, "data", "backups"));
+
+export type BackupProviderType = "local" | "s3" | "webdav" | "sftp";
+
+export interface BackupProviderConfig {
+  id: string;
+  name: string;
+  type: BackupProviderType;
+  isDefault: boolean;
+  // Local
+  localDir?: string;
+  // S3 / R2 / MinIO / B2 (S3-compatible)
+  s3Endpoint?: string;
+  s3Region?: string;
+  s3Bucket?: string;
+  s3Prefix?: string;
+  s3AccessKeyId?: string;
+  s3SecretAccessKey?: string;
+  s3ForcePathStyle?: boolean;
+  // WebDAV (Nextcloud, OwnCloud, Storage Box)
+  webdavUrl?: string;
+  webdavUsername?: string;
+  webdavPassword?: string;
+  webdavBasePath?: string;
+  // SFTP
+  sftpHost?: string;
+  sftpPort?: number;
+  sftpUsername?: string;
+  sftpPassword?: string;
+  sftpRemoteDir?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BackupProviderPublic {
+  id: string;
+  name: string;
+  type: BackupProviderType;
+  isDefault: boolean;
+  localDir?: string;
+  s3Endpoint?: string;
+  s3Region?: string;
+  s3Bucket?: string;
+  s3Prefix?: string;
+  s3AccessKeyId?: string;
+  hasS3Secret?: boolean;
+  s3ForcePathStyle?: boolean;
+  webdavUrl?: string;
+  webdavUsername?: string;
+  hasWebdavPassword?: boolean;
+  webdavBasePath?: string;
+  sftpHost?: string;
+  sftpPort?: number;
+  sftpUsername?: string;
+  hasSftpPassword?: boolean;
+  sftpRemoteDir?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GlobalGitSettings {
+  userName: string;
+  userEmail: string;
+  accessToken: string;
+  updatedAt: number;
+}
+
+export interface GlobalGitSettingsPublic {
+  userName: string;
+  userEmail: string;
+  hasAccessToken: boolean;
+  accessTokenPreview: string;
+  updatedAt: number;
+}
+
+const KEY_BACKUP_PROVIDERS = "global:backup_providers";
+const KEY_GIT_SETTINGS = "global:git";
+
+let settingsDb: RootDatabase<any, string> | null = null;
+
+function getDb(): RootDatabase<any, string> {
+  if (settingsDb) return settingsDb;
+  fs.mkdirSync(path.dirname(SETTINGS_DB_PATH), { recursive: true });
+  settingsDb = open<any, string>({
+    path: SETTINGS_DB_PATH,
+    compression: true,
+  });
+  return settingsDb;
+}
+
+function ensureDefaultLocalProvider(list: BackupProviderConfig[]): BackupProviderConfig[] {
+  if (list.length > 0) {
+    if (!list.some((p) => p.isDefault)) {
+      list[0] = { ...list[0], isDefault: true };
+    }
+    return list;
+  }
+  const now = Date.now();
+  const localDefault: BackupProviderConfig = {
+    id: "local-default",
+    name: "Armazenamento Local (Servidor)",
+    type: "local",
+    isDefault: true,
+    localDir: DEFAULT_LOCAL_BACKUPS_DIR,
+    createdAt: now,
+    updatedAt: now,
+  };
+  return [localDefault];
+}
+
+export function getBackupProvidersRaw(): BackupProviderConfig[] {
+  const db = getDb();
+  const stored = db.get(KEY_BACKUP_PROVIDERS);
+  if (Array.isArray(stored) && stored.length > 0) {
+    return ensureDefaultLocalProvider(stored as BackupProviderConfig[]);
+  }
+  const init = ensureDefaultLocalProvider([]);
+  db.putSync(KEY_BACKUP_PROVIDERS, init);
+  return init;
+}
+
+export function getBackupProviderByIdRaw(providerId?: string): BackupProviderConfig {
+  const list = getBackupProvidersRaw();
+  if (providerId && providerId.trim()) {
+    const found = list.find((p) => p.id === providerId.trim());
+    if (!found) {
+      throw new RouteError(404, "Provedor de backup não encontrado.");
+    }
+    return found;
+  }
+  const def = list.find((p) => p.isDefault) || list[0];
+  return def;
+}
+
+export function sanitizeBackupProvider(p: BackupProviderConfig): BackupProviderPublic {
+  return {
+    id: p.id,
+    name: p.name,
+    type: p.type,
+    isDefault: p.isDefault,
+    localDir: p.localDir,
+    s3Endpoint: p.s3Endpoint,
+    s3Region: p.s3Region,
+    s3Bucket: p.s3Bucket,
+    s3Prefix: p.s3Prefix,
+    s3AccessKeyId: p.s3AccessKeyId,
+    hasS3Secret: Boolean(p.s3SecretAccessKey && p.s3SecretAccessKey.length > 0),
+    s3ForcePathStyle: p.s3ForcePathStyle !== false,
+    webdavUrl: p.webdavUrl,
+    webdavUsername: p.webdavUsername,
+    hasWebdavPassword: Boolean(p.webdavPassword && p.webdavPassword.length > 0),
+    webdavBasePath: p.webdavBasePath,
+    sftpHost: p.sftpHost,
+    sftpPort: p.sftpPort,
+    sftpUsername: p.sftpUsername,
+    hasSftpPassword: Boolean(p.sftpPassword && p.sftpPassword.length > 0),
+    sftpRemoteDir: p.sftpRemoteDir,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  };
+}
+
+export function listBackupProviders(): BackupProviderPublic[] {
+  return getBackupProvidersRaw().map(sanitizeBackupProvider);
+}
+
+export interface UpsertBackupProviderInput {
+  name: string;
+  type: BackupProviderType;
+  isDefault?: boolean;
+  localDir?: string;
+  s3Endpoint?: string;
+  s3Region?: string;
+  s3Bucket?: string;
+  s3Prefix?: string;
+  s3AccessKeyId?: string;
+  s3SecretAccessKey?: string;
+  s3ForcePathStyle?: boolean;
+  webdavUrl?: string;
+  webdavUsername?: string;
+  webdavPassword?: string;
+  webdavBasePath?: string;
+  sftpHost?: string;
+  sftpPort?: number;
+  sftpUsername?: string;
+  sftpPassword?: string;
+  sftpRemoteDir?: string;
+}
+
+function validateAndNormalizeProviderInput(
+  input: UpsertBackupProviderInput,
+  existing?: BackupProviderConfig
+): Omit<BackupProviderConfig, "id" | "createdAt" | "updatedAt"> {
+  const name = (input.name || "").trim();
+  if (name.length < 2 || name.length > 80) {
+    throw new RouteError(400, "O nome do provedor deve ter entre 2 e 80 caracteres.");
+  }
+
+  const type = input.type;
+  if (!["local", "s3", "webdav", "sftp"].includes(type)) {
+    throw new RouteError(400, "Tipo de provedor inválido (use: local, s3, webdav ou sftp).");
+  }
+
+  const base: Omit<BackupProviderConfig, "id" | "createdAt" | "updatedAt"> = {
+    name,
+    type,
+    isDefault: Boolean(input.isDefault),
+  };
+
+  if (type === "local") {
+    const dir = (input.localDir || DEFAULT_LOCAL_BACKUPS_DIR).trim();
+    if (!dir.startsWith("/") || dir === "/") {
+      throw new RouteError(400, "Informe um diretório absoluto válido para backups locais.");
+    }
+    base.localDir = path.posix.normalize(dir);
+  } else if (type === "s3") {
+    const bucket = (input.s3Bucket || "").trim();
+    const accessKey = (input.s3AccessKeyId || "").trim();
+    const secretKey =
+      input.s3SecretAccessKey !== undefined && input.s3SecretAccessKey.trim() !== ""
+        ? input.s3SecretAccessKey.trim()
+        : existing?.s3SecretAccessKey || "";
+    const endpoint = (input.s3Endpoint || "https://s3.amazonaws.com").trim().replace(/\/+$/, "");
+    const region = (input.s3Region || "us-east-1").trim();
+
+    if (!bucket) throw new RouteError(400, "Informe o nome do Bucket S3.");
+    if (!accessKey) throw new RouteError(400, "Informe o Access Key ID S3.");
+    if (!secretKey) throw new RouteError(400, "Informe o Secret Access Key S3.");
+    if (!/^https?:\/\/.+/.test(endpoint)) {
+      throw new RouteError(400, "Endpoint S3 inválido (deve iniciar com http:// ou https://).");
+    }
+
+    base.s3Endpoint = endpoint;
+    base.s3Region = region || "us-east-1";
+    base.s3Bucket = bucket;
+    base.s3Prefix = (input.s3Prefix || "").trim().replace(/^\/+|\/+$/g, "");
+    base.s3AccessKeyId = accessKey;
+    base.s3SecretAccessKey = secretKey;
+    base.s3ForcePathStyle = input.s3ForcePathStyle !== false;
+  } else if (type === "webdav") {
+    const url = (input.webdavUrl || "").trim().replace(/\/+$/, "");
+    const username = (input.webdavUsername || "").trim();
+    const password =
+      input.webdavPassword !== undefined && input.webdavPassword !== ""
+        ? input.webdavPassword
+        : existing?.webdavPassword || "";
+    if (!/^https?:\/\/.+/.test(url)) {
+      throw new RouteError(400, "URL WebDAV inválida (deve iniciar com http:// ou https://).");
+    }
+    base.webdavUrl = url;
+    base.webdavUsername = username;
+    base.webdavPassword = password;
+    base.webdavBasePath = (input.webdavBasePath || "").trim().replace(/^\/+|\/+$/g, "");
+  } else if (type === "sftp") {
+    const host = (input.sftpHost || "").trim();
+    const port = Number(input.sftpPort) || 22;
+    const username = (input.sftpUsername || "").trim();
+    const password =
+      input.sftpPassword !== undefined && input.sftpPassword !== ""
+        ? input.sftpPassword
+        : existing?.sftpPassword || "";
+    const remoteDir = (input.sftpRemoteDir || "/backups").trim();
+
+    if (!host) throw new RouteError(400, "Informe o host do servidor SFTP.");
+    if (!username) throw new RouteError(400, "Informe o usuário SFTP.");
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new RouteError(400, "Porta SFTP inválida (1–65535).");
+    }
+    base.sftpHost = host;
+    base.sftpPort = port;
+    base.sftpUsername = username;
+    base.sftpPassword = password;
+    base.sftpRemoteDir = remoteDir.replace(/\/+$/, "") || "/";
+  }
+
+  return base;
+}
+
+export async function createBackupProvider(
+  input: UpsertBackupProviderInput
+): Promise<BackupProviderPublic[]> {
+  const list = getBackupProvidersRaw();
+  const normalized = validateAndNormalizeProviderInput(input);
+  const now = Date.now();
+  const nextItem: BackupProviderConfig = {
+    ...normalized,
+    id: generateUuidV7Compact(),
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const nextList = nextItem.isDefault
+    ? list.map((p) => ({ ...p, isDefault: false })).concat([nextItem])
+    : list.concat([nextItem]);
+
+  await getDb().put(KEY_BACKUP_PROVIDERS, ensureDefaultLocalProvider(nextList));
+  return listBackupProviders();
+}
+
+export async function updateBackupProvider(
+  id: string,
+  input: UpsertBackupProviderInput
+): Promise<BackupProviderPublic[]> {
+  const list = getBackupProvidersRaw();
+  const existing = list.find((p) => p.id === id);
+  if (!existing) {
+    throw new RouteError(404, "Provedor de backup não encontrado.");
+  }
+
+  const normalized = validateAndNormalizeProviderInput(input, existing);
+  const updatedItem: BackupProviderConfig = {
+    ...normalized,
+    id: existing.id,
+    createdAt: existing.createdAt,
+    updatedAt: Date.now(),
+  };
+
+  let nextList = list.map((p) => (p.id === id ? updatedItem : p));
+  if (updatedItem.isDefault) {
+    nextList = nextList.map((p) => ({ ...p, isDefault: p.id === id }));
+  }
+
+  await getDb().put(KEY_BACKUP_PROVIDERS, ensureDefaultLocalProvider(nextList));
+  return listBackupProviders();
+}
+
+export async function setDefaultBackupProvider(id: string): Promise<BackupProviderPublic[]> {
+  const list = getBackupProvidersRaw();
+  if (!list.some((p) => p.id === id)) {
+    throw new RouteError(404, "Provedor de backup não encontrado.");
+  }
+  const nextList = list.map((p) => ({
+    ...p,
+    isDefault: p.id === id,
+    updatedAt: p.id === id ? Date.now() : p.updatedAt,
+  }));
+  await getDb().put(KEY_BACKUP_PROVIDERS, nextList);
+  return listBackupProviders();
+}
+
+export async function deleteBackupProvider(id: string): Promise<BackupProviderPublic[]> {
+  const list = getBackupProvidersRaw();
+  if (!list.some((p) => p.id === id)) {
+    throw new RouteError(404, "Provedor de backup não encontrado.");
+  }
+  if (list.length <= 1) {
+    throw new RouteError(400, "É necessário manter ao menos um provedor de backup configurado.");
+  }
+  const filtered = list.filter((p) => p.id !== id);
+  await getDb().put(KEY_BACKUP_PROVIDERS, ensureDefaultLocalProvider(filtered));
+  return listBackupProviders();
+}
+
+// =============================
+// CONFIGURAÇÕES GLOBAIS DO GIT
+// =============================
+
+export function getGlobalGitSettingsRaw(): GlobalGitSettings {
+  const stored = getDb().get(KEY_GIT_SETTINGS) as Partial<GlobalGitSettings> | undefined;
+  return {
+    userName: typeof stored?.userName === "string" ? stored.userName : "",
+    userEmail: typeof stored?.userEmail === "string" ? stored.userEmail : "",
+    accessToken: typeof stored?.accessToken === "string" ? stored.accessToken : "",
+    updatedAt: typeof stored?.updatedAt === "number" ? stored.updatedAt : 0,
+  };
+}
+
+function maskTokenPreview(token: string): string {
+  if (!token) return "";
+  if (token.length <= 8) return "••••••••";
+  return `${token.slice(0, 4)}••••${token.slice(-4)}`;
+}
+
+export function getGlobalGitSettings(): GlobalGitSettingsPublic {
+  const raw = getGlobalGitSettingsRaw();
+  return {
+    userName: raw.userName,
+    userEmail: raw.userEmail,
+    hasAccessToken: raw.accessToken.length > 0,
+    accessTokenPreview: maskTokenPreview(raw.accessToken),
+    updatedAt: raw.updatedAt,
+  };
+}
+
+export async function updateGlobalGitSettings(input: {
+  userName?: string;
+  userEmail?: string;
+  accessToken?: string;
+  clearAccessToken?: boolean;
+}): Promise<GlobalGitSettingsPublic> {
+  const current = getGlobalGitSettingsRaw();
+  const nextUserName =
+    input.userName !== undefined ? input.userName.trim().slice(0, 120) : current.userName;
+  const nextUserEmail =
+    input.userEmail !== undefined ? input.userEmail.trim().slice(0, 160) : current.userEmail;
+
+  let nextToken = current.accessToken;
+  if (input.clearAccessToken) {
+    nextToken = "";
+  } else if (input.accessToken !== undefined && input.accessToken.trim() !== "") {
+    nextToken = input.accessToken.trim().slice(0, 512);
+  }
+
+  const updated: GlobalGitSettings = {
+    userName: nextUserName,
+    userEmail: nextUserEmail,
+    accessToken: nextToken,
+    updatedAt: Date.now(),
+  };
+
+  await getDb().put(KEY_GIT_SETTINGS, updated);
+  return getGlobalGitSettings();
+}
+
+// =============================
+// CONTA & SEGURANÇA DO PAINEL
+// =============================
+
+export function getPanelAccountInfo(): { username: string } {
+  const creds = loadPanelCredentials();
+  return { username: creds.PANEL_USER };
+}
+
+export async function updatePanelAccountCredentials(input: {
+  currentPassword: string;
+  newUsername?: string;
+  newPassword?: string;
+}): Promise<{ username: string; passwordChanged: boolean; usernameChanged: boolean }> {
+  const storedHash = await ensurePanelPasswordHashed();
+  if (!storedHash) {
+    throw new RouteError(400, "Configuração inicial do painel ainda não foi concluída.");
+  }
+  const current = loadPanelCredentials();
+
+  if (
+    !input.currentPassword ||
+    !(await verifyCredentials(current.PANEL_USER, input.currentPassword))
+  ) {
+    throw new RouteError(400, "Senha atual incorreta.");
+  }
+
+  const nextUser =
+    input.newUsername !== undefined && input.newUsername.trim() !== ""
+      ? input.newUsername.trim()
+      : current.PANEL_USER;
+
+  const hasNewPassword = input.newPassword !== undefined && input.newPassword !== "";
+  if (nextUser.length < 2 || nextUser.length > 64) {
+    throw new RouteError(400, "O username deve ter entre 2 e 64 caracteres.");
+  }
+  if (hasNewPassword && (input.newPassword!.length < 4 || input.newPassword!.length > 128)) {
+    throw new RouteError(400, "A nova senha deve ter entre 4 e 128 caracteres.");
+  }
+
+  const nextStoredPass = hasNewPassword
+    ? await hashPasswordArgon2(input.newPassword!)
+    : storedHash;
+
+  savePanelCredentials(nextUser, nextStoredPass);
+
+  const passwordChanged =
+    hasNewPassword && input.newPassword !== input.currentPassword;
+
+  return {
+    username: nextUser,
+    usernameChanged: nextUser !== current.PANEL_USER,
+    passwordChanged,
+  };
+}

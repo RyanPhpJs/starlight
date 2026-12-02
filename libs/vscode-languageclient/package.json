@@ -1,0 +1,7 @@
+{
+  "name": "vscode-languageclient",
+  "version": "1.0.0",
+  "description": "VS Code compatible LanguageClient & ExtensionHost library for Starlight IDE (Chrome 100+)",
+  "main": "./index.ts",
+  "types": "./index.ts"
+}

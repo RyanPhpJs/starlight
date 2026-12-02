@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <rect width="64" height="64" rx="14" fill="#003545"/>
+  <path d="M13 40c5-12 13-19 23-19 7 0 12 4 15 10-4-1-8 0-12 2-6 3-11 7-26 7z" fill="none" stroke="#c0765a" stroke-width="3.2" stroke-linejoin="round"/>
+  <circle cx="40" cy="27" r="2.2" fill="#ffffff"/>
+  <text x="32" y="56" text-anchor="middle" fill="#e2e8f0" font-family="Arial,sans-serif" font-size="8.5" font-weight="bold">MariaDB</text>
+</svg>
