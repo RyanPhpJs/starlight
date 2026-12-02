@@ -2,11 +2,10 @@
 FROM node:24.22.1-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    NODE_ENV=production \
     STARLIGHT_DATA_DIR=/starlight \
     WORKSPACE_DIR=/starlight/workspaces \
     STARLIGHT_BACKUPS_DIR=/starlight/backups \
-    PANEL_PORT=8300
+    PANEL_PORT=2053
 
 # Utilitários do sistema necessários para:
 # - Detecção de GPU (pciutils / lspci)
@@ -27,10 +26,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /opt/starlight
 
-# Instala dependências aproveitando o cache de layers do Docker
+# Instala todas as dependências (incluindo devDependencies usadas no build do frontend e LSP)
 COPY package.json package-lock.json ./
 COPY libs ./libs
-RUN npm ci || npm install
+RUN npm ci --include=dev || npm install --include=dev
 
 # Copia o código-fonte do painel
 COPY . .
@@ -48,7 +47,9 @@ RUN mkdir -p \
 # Compila os assets do frontend dentro da imagem starlight
 RUN npm run build:client
 
-EXPOSE 8300
+ENV NODE_ENV=production
+
+EXPOSE 2053
 
 # Atualiza bundles LSP no volume montado em /opt/starlight/data/lsp e inicia o painel
 CMD ["sh", "-c", "node scripts/build-lsp-bundles.mjs && ./node_modules/.bin/tsx index.ts"]
