@@ -22,8 +22,12 @@ data/backups/*
 !data/backups/.CLEAN.txt
 data/lsp/*
 !data/lsp/.CLEAN.txt
+data/ide-themes/*
+!data/ide-themes/.CLEAN.txt
 public/assets/*
 !public/assets/.CLEAN.txt
+public/ide-assets/*
+!public/ide-assets/.CLEAN.txt
 *.log
 .env
 .env.*

@@ -1,5 +1,5 @@
 import { route, z } from "@app/router";
-import { cancelIdeAcpTurn } from "../../../../../src/sys/ideAcp";
+import { cancelIdeAcpTurn } from "../../../../../sys/ideAcp";
 
 export const post = route(
   {

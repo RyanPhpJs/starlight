@@ -21,6 +21,7 @@ export const put = route(
       containerWorkDir: z.string().trim().max(256).optional(),
       replicas: z.number().int().min(1).max(32).optional(),
       gpuAccess: z.boolean().optional(),
+      ideType: z.enum(["starlight", "theia"]).optional(),
       resources: z
         .object({
           cpuLimit: z.number().min(0.05).max(256).nullable().optional(),

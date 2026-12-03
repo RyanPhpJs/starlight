@@ -80,6 +80,7 @@ export interface GlobalGitSettings {
   userName: string;
   userEmail: string;
   accessToken: string;
+  allowedHost: string;
   updatedAt: number;
 }
 
@@ -88,6 +89,7 @@ export interface GlobalGitSettingsPublic {
   userEmail: string;
   hasAccessToken: boolean;
   accessTokenPreview: string;
+  allowedHost: string;
   updatedAt: number;
 }
 
@@ -373,12 +375,62 @@ export async function deleteBackupProvider(id: string): Promise<BackupProviderPu
 // CONFIGURAÇÕES GLOBAIS DO GIT
 // =============================
 
+export const DEFAULT_GIT_ALLOWED_HOST = "github.com";
+
+export function normalizeGitAllowedHost(raw: string | undefined): string {
+  const trimmed = (raw || "").trim().toLowerCase();
+  if (!trimmed) return "";
+
+  let candidate = trimmed;
+  if (/^https?:\/\//i.test(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      candidate = parsed.host.toLowerCase();
+    } catch {
+      throw new RouteError(400, "Host permitido do Git inválido (ex.: github.com ou gitlab.com).");
+    }
+  } else {
+    candidate = candidate.replace(/^\/+|\/.*$/g, "");
+  }
+
+  if (!candidate || candidate.length > 253) {
+    throw new RouteError(400, "Host permitido do Git inválido (ex.: github.com ou gitlab.com).");
+  }
+
+  // Aceita hostname[:porta] sem espaços, curingas ou credenciais
+  if (!/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::[0-9]{1,5})?$/.test(candidate)) {
+    throw new RouteError(
+      400,
+      "Host permitido do Git inválido. Informe apenas o domínio/host (ex.: github.com, gitlab.com ou git.empresa.com:8443)."
+    );
+  }
+
+  const colonIdx = candidate.lastIndexOf(":");
+  if (colonIdx !== -1) {
+    const port = Number(candidate.slice(colonIdx + 1));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new RouteError(400, "Porta inválida no host permitido do Git (1–65535).");
+    }
+  }
+
+  return candidate;
+}
+
 export function getGlobalGitSettingsRaw(): GlobalGitSettings {
   const stored = getDb().get(KEY_GIT_SETTINGS) as Partial<GlobalGitSettings> | undefined;
+  let allowedHost = DEFAULT_GIT_ALLOWED_HOST;
+  if (typeof stored?.allowedHost === "string" && stored.allowedHost.trim()) {
+    try {
+      allowedHost = normalizeGitAllowedHost(stored.allowedHost) || DEFAULT_GIT_ALLOWED_HOST;
+    } catch {
+      allowedHost = DEFAULT_GIT_ALLOWED_HOST;
+    }
+  }
   return {
     userName: typeof stored?.userName === "string" ? stored.userName : "",
     userEmail: typeof stored?.userEmail === "string" ? stored.userEmail : "",
     accessToken: typeof stored?.accessToken === "string" ? stored.accessToken : "",
+    allowedHost,
     updatedAt: typeof stored?.updatedAt === "number" ? stored.updatedAt : 0,
   };
 }
@@ -396,6 +448,7 @@ export function getGlobalGitSettings(): GlobalGitSettingsPublic {
     userEmail: raw.userEmail,
     hasAccessToken: raw.accessToken.length > 0,
     accessTokenPreview: maskTokenPreview(raw.accessToken),
+    allowedHost: raw.allowedHost,
     updatedAt: raw.updatedAt,
   };
 }
@@ -404,6 +457,7 @@ export async function updateGlobalGitSettings(input: {
   userName?: string;
   userEmail?: string;
   accessToken?: string;
+  allowedHost?: string;
   clearAccessToken?: boolean;
 }): Promise<GlobalGitSettingsPublic> {
   const current = getGlobalGitSettingsRaw();
@@ -411,6 +465,10 @@ export async function updateGlobalGitSettings(input: {
     input.userName !== undefined ? input.userName.trim().slice(0, 120) : current.userName;
   const nextUserEmail =
     input.userEmail !== undefined ? input.userEmail.trim().slice(0, 160) : current.userEmail;
+  const nextAllowedHost =
+    input.allowedHost !== undefined
+      ? normalizeGitAllowedHost(input.allowedHost) || DEFAULT_GIT_ALLOWED_HOST
+      : current.allowedHost || DEFAULT_GIT_ALLOWED_HOST;
 
   let nextToken = current.accessToken;
   if (input.clearAccessToken) {
@@ -423,6 +481,7 @@ export async function updateGlobalGitSettings(input: {
     userName: nextUserName,
     userEmail: nextUserEmail,
     accessToken: nextToken,
+    allowedHost: nextAllowedHost,
     updatedAt: Date.now(),
   };
 

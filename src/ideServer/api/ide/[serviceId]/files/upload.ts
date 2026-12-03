@@ -1,0 +1,109 @@
+import { RouteError } from "@app/router";
+import type { Request, Response } from "express";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import { findAppServiceFastMetaByServiceId } from "../../../../../sys/appServices";
+import { resolveUploadDestination } from "../../../../../sys/fileManager";
+
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+
+export const post = async (req: Request, res: Response) => {
+  let destFullPath = "";
+
+  try {
+    const meta = findAppServiceFastMetaByServiceId(String(req.params.serviceId || ""));
+    const dirPath = typeof req.query.path === "string" ? req.query.path : "";
+    const fileName = typeof req.query.filename === "string" ? req.query.filename : "";
+
+    if (!fileName) {
+      res.status(400).json({ ok: false, error: "Informe o nome do arquivo (filename)." });
+      return;
+    }
+
+    const contentLength = Number(req.headers["content-length"]);
+    if (Number.isFinite(contentLength) && contentLength > MAX_UPLOAD_BYTES) {
+      res.status(413).json({ ok: false, error: "Arquivo excede o limite de 100MB." });
+      return;
+    }
+
+    const dest = await resolveUploadDestination(meta.workspaceId, meta.id, dirPath, fileName);
+    destFullPath = dest.fullPath;
+
+    if (req.readableEnded) {
+      const content =
+        typeof req.body === "string"
+          ? req.body
+          : req.body !== undefined
+            ? JSON.stringify(req.body, null, 2)
+            : "";
+      await fsp.writeFile(destFullPath, content, "utf8");
+      const stat = await fsp.stat(destFullPath);
+      res.status(201).json({
+        ok: true,
+        data: {
+          relativePath: dest.relativePath,
+          displayPath: dest.displayPath,
+          size: stat.size,
+        },
+      });
+      return;
+    }
+
+    const totalWritten = await new Promise<number>((resolve, reject) => {
+      const writeStream = fs.createWriteStream(destFullPath);
+      let bytes = 0;
+      let aborted = false;
+
+      const fail = (err: Error) => {
+        if (aborted) return;
+        aborted = true;
+        req.pause();
+        writeStream.destroy();
+        reject(err);
+      };
+
+      req.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buf.length;
+        if (bytes > MAX_UPLOAD_BYTES) {
+          fail(new RouteError(413, "Arquivo excede o limite de 100MB."));
+          return;
+        }
+        if (!writeStream.write(buf)) {
+          req.pause();
+          writeStream.once("drain", () => {
+            if (!aborted) req.resume();
+          });
+        }
+      });
+
+      req.on("end", () => {
+        if (!aborted) writeStream.end();
+      });
+      req.on("error", (err) => fail(err));
+      req.on("aborted", () => fail(new RouteError(400, "Upload abortado pelo cliente.")));
+      writeStream.on("finish", () => {
+        if (!aborted) resolve(bytes);
+      });
+      writeStream.on("error", (err) => fail(err));
+    });
+
+    res.status(201).json({
+      ok: true,
+      data: {
+        relativePath: dest.relativePath,
+        displayPath: dest.displayPath,
+        size: totalWritten,
+      },
+    });
+  } catch (err: any) {
+    if (destFullPath) {
+      await fsp.rm(destFullPath, { force: true }).catch(() => {});
+    }
+    const status = err instanceof RouteError ? err.status : 500;
+    res.status(status).json({
+      ok: false,
+      error: err?.message || "Erro ao fazer upload do arquivo.",
+    });
+  }
+};

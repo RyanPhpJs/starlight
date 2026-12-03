@@ -1,8 +1,9 @@
 import { RouteError } from "@app/router";
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
+import type http from "node:http";
 import type https from "node:https";
 import path from "node:path";
 import { PassThrough, type Duplex } from "node:stream";
@@ -20,10 +21,12 @@ import { ROOT_DIR } from "./config";
 import { resolveSafeServicePath } from "./fileManager";
 import { getShutdownAbortSignal, registerShutdownHook } from "./processManager";
 import { docker, getWorkspaceLspDir } from "./workspaces";
+import { validateWebSocketOrigin } from "./wsOrigin";
 
 const execFileAsync = promisify(execFile);
 
-export const DEFAULT_LSP_DATA_DIR = path.join(ROOT_DIR, "data", "lsp");
+export const DEFAULT_LSP_DATA_DIR =
+  process.env.IDE_DEFAULT_LSP_DIR?.trim() || path.join(ROOT_DIR, "data", "lsp");
 const MICROSOFT_LSP_SERVERS_URL =
   "https://microsoft.github.io/language-server-protocol/implementors/servers/";
 const MICROSOFT_LSP_CACHE_PATH = path.join(DEFAULT_LSP_DATA_DIR, "microsoft-lsp-catalog.json");
@@ -1777,6 +1780,7 @@ async function bridgeLspInContainer(
   const uriGuard = createContainerUriGuard(service);
   let closed = false;
   let execStream: Duplex | null = null;
+  let localChild: ChildProcess | null = null;
   const pendingOutgoingToLsp: unknown[] = [];
 
   if (lspActivityListener) {
@@ -1830,6 +1834,23 @@ async function bridgeLspInContainer(
         // ignora
       }
       execStream = null;
+    }
+
+    if (localChild) {
+      const child = localChild;
+      localChild = null;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignora
+      }
+      setTimeout(() => {
+        try {
+          if (child.exitCode === null) child.kill("SIGKILL");
+        } catch {
+          // ignora
+        }
+      }, 800).unref();
     }
 
     if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
@@ -1913,6 +1934,57 @@ async function bridgeLspInContainer(
   });
 
   try {
+    const parseStdout = createLspStdoutParser((msg) => {
+      if (lspActivityListener) {
+        lspActivityListener(service.id);
+      }
+      if (ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(JSON.stringify(msg));
+      } catch {
+        // ignora erro de envio em socket fechando
+      }
+    });
+
+    if (process.env.IDE_RUNNING_IN_CONTAINER === "1") {
+      // Já estamos dentro do container único da IDE: inicia o LSP diretamente como processo filho local
+      const [bin, ...args] = descriptor.containerCmd;
+      const child = spawn(bin, args, {
+        cwd: fs.existsSync(cwdContainerPath) ? cwdContainerPath : service.workDir,
+        env: { ...process.env, NO_COLOR: "1" },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      if (closed) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignora
+        }
+        return;
+      }
+
+      localChild = child;
+      execStream = child.stdin as unknown as Duplex;
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        parseStdout(chunk);
+      });
+      child.stderr.on("data", () => {});
+      child.on("exit", () => {
+        cleanup("LSP process exited");
+      });
+      child.on("error", () => {
+        cleanup("LSP process error");
+      });
+
+      while (pendingOutgoingToLsp.length > 0 && !closed && execStream) {
+        const nextMsg = pendingOutgoingToLsp.shift();
+        writeLspFrame(execStream, nextMsg);
+      }
+      return;
+    }
+
     if (!ideContainerEnsurer) {
       throw new Error("Gerenciador de container da IDE não inicializado.");
     }
@@ -1954,18 +2026,6 @@ async function bridgeLspInContainer(
     const stdoutPass = new PassThrough();
     const stderrPass = new PassThrough();
     docker.modem.demuxStream(stream, stdoutPass, stderrPass);
-
-    const parseStdout = createLspStdoutParser((msg) => {
-      if (lspActivityListener) {
-        lspActivityListener(service.id);
-      }
-      if (ws.readyState !== WebSocket.OPEN) return;
-      try {
-        ws.send(JSON.stringify(msg));
-      } catch {
-        // ignora erro de envio em socket fechando
-      }
-    });
 
     stdoutPass.on("data", (chunk: Buffer) => {
       parseStdout(chunk);
@@ -2010,7 +2070,7 @@ function rejectUpgrade(socket: Duplex, statusLine: string): void {
 }
 
 export function attachLspWebSocketServer(
-  server: https.Server,
+  server: http.Server | https.Server,
   sessionMiddleware: RequestHandler
 ): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
@@ -2051,6 +2111,14 @@ export function attachLspWebSocketServer(
       const sess = (req as any).session;
       if (!sess || sess.authenticated !== true || !sess.user) {
         rejectUpgrade(socket, "401 Unauthorized");
+        return;
+      }
+
+      const originCheck = validateWebSocketOrigin(req, {
+        trustForwardedHost: process.env.IDE_RUNNING_IN_CONTAINER === "1",
+      });
+      if (!originCheck.ok) {
+        rejectUpgrade(socket, "403 Forbidden");
         return;
       }
 

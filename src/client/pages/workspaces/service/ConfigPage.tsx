@@ -7,6 +7,7 @@ import {
   ServiceModuleHeader,
   type AppServiceDetails,
   type ManagedImageOption,
+  type ServiceIdeType,
 } from "./types";
 
 interface ConfigModuleViewProps {
@@ -46,6 +47,11 @@ function ConfigModuleView(props: ConfigModuleViewProps) {
   const [cfgGpuAccess, setCfgGpuAccess] = useState(
     Boolean(props.initialService && props.initialService.gpuAccess)
   );
+  const [cfgIdeType, setCfgIdeType] = useState<ServiceIdeType>(
+    props.initialService && props.initialService.ideType === "theia"
+      ? "theia"
+      : "starlight"
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(props.initialError);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -81,6 +87,7 @@ function ConfigModuleView(props: ConfigModuleViewProps) {
         containerWorkDir: cfgWorkDir.trim() || "/home/container",
         replicas: replicasNum,
         gpuAccess: cfgGpuAccess,
+        ideType: cfgIdeType,
       })
       .then(function (res) {
         if (res && res.data) {
@@ -92,6 +99,7 @@ function ConfigModuleView(props: ConfigModuleViewProps) {
           setCfgWorkDir(res.data.containerWorkDir || "/home/container");
           setCfgReplicas(String(res.data.replicas || 1));
           setCfgGpuAccess(Boolean(res.data.gpuAccess));
+          setCfgIdeType(res.data.ideType === "theia" ? "theia" : "starlight");
         }
         if (recreateAfter) {
           return api
@@ -275,6 +283,29 @@ function ConfigModuleView(props: ConfigModuleViewProps) {
               </p>
             </div>
           </div>
+        </div>
+
+        <div className="form-group">
+          <label className="form-label" htmlFor="cfg-ide-type">
+            IDE do Serviço
+          </label>
+          <select
+            id="cfg-ide-type"
+            className="form-input"
+            value={cfgIdeType}
+            onChange={function (e) {
+              setCfgIdeType(e.target.value === "theia" ? "theia" : "starlight");
+            }}
+            disabled={saving}
+          >
+            <option value="starlight">Starlight IDE (Padrão)</option>
+            <option value="theia">Theia IDE (Eclipse Theia)</option>
+          </select>
+          <p className="status-note">
+            {cfgIdeType === "theia"
+              ? "Inicia um container isolado do Eclipse Theia sob demanda com terminal modificado conectado diretamente à cópia do container deste serviço."
+              : "IDE própria do Starlight em container isolado (Monaco, LSPs, Chat LLM, ACP e terminal na cópia do container do serviço)."}
+          </p>
         </div>
 
         {/* Acesso à GPU com detecção automática de hardware (iGPU / NVIDIA / AMD / DRM) */}

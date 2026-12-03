@@ -107,6 +107,11 @@ export async function ensureTraefikCloudflarePluginEnabled(): Promise<{
   const nextBinds = existingBinds.filter((b) => !b.includes(":/plugins-local"));
   nextBinds.push(getExpectedPluginBind());
 
+  const existingNetworkMode = info.HostConfig?.NetworkMode || "bridge";
+  const extraNetworks = Object.keys(info.NetworkSettings?.Networks || {}).filter(
+    (n) => n && n !== existingNetworkMode && n !== "host" && n !== "none"
+  );
+
   const createOpts: Record<string, any> = {
     name: TRAEFIK_CONTAINER_NAME,
     Image: info.Config.Image,
@@ -116,9 +121,12 @@ export async function ensureTraefikCloudflarePluginEnabled(): Promise<{
     ExposedPorts: info.Config.ExposedPorts,
     HostConfig: {
       Binds: nextBinds,
-      NetworkMode: info.HostConfig?.NetworkMode || "host",
+      NetworkMode: existingNetworkMode,
       RestartPolicy: info.HostConfig?.RestartPolicy || { Name: "unless-stopped" },
       PortBindings: info.HostConfig?.PortBindings,
+      CapDrop: info.HostConfig?.CapDrop,
+      CapAdd: info.HostConfig?.CapAdd,
+      SecurityOpt: info.HostConfig?.SecurityOpt,
     },
   };
 
@@ -129,6 +137,10 @@ export async function ensureTraefikCloudflarePluginEnabled(): Promise<{
 
   const recreated = await docker.createContainer(createOpts);
   await recreated.start();
+
+  for (const netName of extraNetworks) {
+    await docker.getNetwork(netName).connect({ Container: TRAEFIK_CONTAINER_NAME }).catch(() => {});
+  }
 
   // Breve pausa para o Traefik inicializar o plugin Yaegi
   await new Promise((r) => setTimeout(r, 800));

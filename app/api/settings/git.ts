@@ -11,6 +11,7 @@ export const put = route(
       userName: z.string().max(120).optional(),
       userEmail: z.string().max(160).optional(),
       accessToken: z.string().max(512).optional(),
+      allowedHost: z.string().max(255).optional(),
       clearAccessToken: z.boolean().optional(),
     },
   },
@@ -19,6 +20,7 @@ export const put = route(
       userName: body.userName,
       userEmail: body.userEmail,
       accessToken: body.accessToken,
+      allowedHost: body.allowedHost,
       clearAccessToken: body.clearAccessToken,
     });
   }

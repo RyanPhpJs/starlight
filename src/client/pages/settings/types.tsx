@@ -34,6 +34,7 @@ export interface GlobalGitSettingsPublic {
   userEmail: string;
   hasAccessToken: boolean;
   accessTokenPreview: string;
+  allowedHost: string;
   updatedAt: number;
 }
 

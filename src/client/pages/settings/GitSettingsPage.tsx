@@ -15,6 +15,7 @@ function GitSettingsView(props: {
   const [gitInfo, setGitInfo] = useState<GlobalGitSettingsPublic>(props.initialGit);
   const [userName, setUserName] = useState(props.initialGit.userName || "");
   const [userEmail, setUserEmail] = useState(props.initialGit.userEmail || "");
+  const [allowedHost, setAllowedHost] = useState(props.initialGit.allowedHost || "github.com");
   const [accessToken, setAccessToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(props.initialError);
@@ -30,6 +31,7 @@ function GitSettingsView(props: {
       .put<ApiEnvelope<GlobalGitSettingsPublic>>("/settings/git", {
         userName: userName.trim(),
         userEmail: userEmail.trim(),
+        allowedHost: allowedHost.trim(),
         accessToken: accessToken.trim() ? accessToken.trim() : undefined,
       })
       .then(function (res) {
@@ -37,6 +39,7 @@ function GitSettingsView(props: {
           setGitInfo(res.data);
           setUserName(res.data.userName || "");
           setUserEmail(res.data.userEmail || "");
+          setAllowedHost(res.data.allowedHost || "github.com");
           setAccessToken("");
         }
         setInfoMsg("Configurações globais do Git salvas com sucesso.");
@@ -141,6 +144,27 @@ function GitSettingsView(props: {
 
           <div className="form-group">
             <label className="form-label">
+              Host permitido para envio do Token (HTTPS)
+            </label>
+            <input
+              type="text"
+              className="form-input"
+              placeholder="github.com"
+              value={allowedHost}
+              onChange={function (e) {
+                setAllowedHost(e.target.value);
+              }}
+              disabled={busy}
+            />
+            <p className="form-hint">
+              Por segurança, o token nunca é enviado para outros domínios ou remotes alterados.
+              Informe apenas o host esperado (ex.: <code>github.com</code>,{" "}
+              <code>gitlab.com</code> ou <code>git.empresa.com:8443</code>).
+            </p>
+          </div>
+
+          <div className="form-group">
+            <label className="form-label">
               Personal Access Token (PAT) — GitHub, GitLab, Gitea, Bitbucket
             </label>
             <input
@@ -160,8 +184,9 @@ function GitSettingsView(props: {
               disabled={busy}
             />
             <p className="form-hint">
-              O token é injetado de forma segura via cabeçalho <code>http.extraHeader</code>{" "}
-              (sem gravar senhas em texto puro no <code>.git/config</code> dos repositórios).
+              O token é limitado exclusivamente ao host configurado via{" "}
+              <code>http.https://&lt;host&gt;/.extraHeader</code> (sem gravar senhas no{" "}
+              <code>.git/config</code>) e, por padrão, só é enviado ao editar o repositório (Push).
             </p>
           </div>
 
@@ -195,6 +220,7 @@ export default (
         userEmail: "",
         hasAccessToken: false,
         accessTokenPreview: "",
+        allowedHost: "github.com",
         updatedAt: 0,
       };
       var error: string | null = null;

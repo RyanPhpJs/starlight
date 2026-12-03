@@ -1,18 +1,17 @@
 import { route, z } from "@app/router";
 import fsp from "node:fs/promises";
-import { resolveIdeServiceContext } from "../../../src/sys/fileManager";
+import { resolveIdeServiceContext } from "../../../sys/fileManager";
 import {
-  ensureIdeShellContainer,
   ideShellContainerName,
   touchIdeSessionActivity,
-} from "../../../src/sys/ideTerminal";
-import { listInstalledIdeThemes } from "../../../src/sys/ideThemes";
-import { getWorkspaceFormattingConfig } from "../../../src/sys/ideFormatting";
+} from "../../../sys/ideTerminal";
+import { listInstalledIdeThemes } from "../../../sys/ideThemes";
+import { getWorkspaceFormattingConfig } from "../../../sys/ideFormatting";
 import {
   getLspCapabilitiesSummary,
   getWorkspaceLspCatalog,
-} from "../../../src/sys/lspManager";
-import { getWorkspaceLspDir } from "../../../src/sys/workspaces";
+} from "../../../sys/lspManager";
+import { getWorkspaceLspDir } from "../../../sys/workspaces";
 
 export const get = route(
   {
@@ -24,17 +23,11 @@ export const get = route(
   async ({ params, body }) => {
     const context = await resolveIdeServiceContext(params.serviceId, body.path);
 
-    // Garante a pasta workspaces/[workspaceId]/lsp
+    // Garante a pasta de LSP do workspace
     await fsp.mkdir(getWorkspaceLspDir(context.workspaceId), { recursive: true });
 
-    // Registra atividade da IDE e inicia/garante o container shell da IDE em paralelo
+    // Registra atividade da IDE (o container cópia do serviço só é criado sob demanda ao abrir o Terminal)
     touchIdeSessionActivity(context.id);
-    void ensureIdeShellContainer(context.id).catch((err) => {
-      console.error(
-        `[ide] Falha ao preparar container shell da IDE para ${context.id}:`,
-        err?.message || err
-      );
-    });
 
     return {
       ...context,

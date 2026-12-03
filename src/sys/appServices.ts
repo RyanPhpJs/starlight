@@ -8,6 +8,13 @@ import { PassThrough, Writable } from "node:stream";
 import { promisify } from "node:util";
 import { open, type RootDatabase } from "lmdb";
 import { ROOT_DIR } from "./config";
+import {
+  buildScopedGitAuthArgs,
+  normalizeComparableRemoteUrl,
+  runIsolatedGit,
+  runIsolatedGitStatusBatch,
+  validateSafeGitRemoteUrl,
+} from "./gitRunner";
 import { getGlobalGitSettingsRaw } from "./globalSettings";
 import {
   buildDockerGpuHostConfig,
@@ -22,10 +29,28 @@ import {
 import {
   assertValidWorkspaceId,
   docker,
+  ensureTraefikConnectedToNetwork,
   generateUuidV7Compact,
   getWorkspaceById,
   getWorkspaceRecordFast,
 } from "./workspaces";
+import {
+  deliverWebhookToUrls,
+  normalizeDiscordWebhookConfig,
+  normalizeWebhookEvents,
+  normalizeWebhookUrls,
+  type AppServiceWebhook,
+  type DiscordWebhookConfig,
+  type WebhookDeliverySummary,
+  type WebhookEventType,
+} from "./webhooks";
+
+export type {
+  AppServiceWebhook,
+  DiscordWebhookConfig,
+  WebhookDeliverySummary,
+  WebhookEventType,
+};
 
 const execFileAsync = promisify(execFile);
 
@@ -129,6 +154,12 @@ export interface AppServiceReplicaStatus {
   ipv4: string;
 }
 
+export type ServiceIdeType = "starlight" | "theia";
+
+export function normalizeServiceIdeType(raw?: string | null): ServiceIdeType {
+  return raw === "theia" ? "theia" : "starlight";
+}
+
 export interface AppServiceRecord {
   id: string;
   workspaceId: string;
@@ -144,14 +175,17 @@ export interface AppServiceRecord {
   exportedPorts?: AppServicePortMapping[];
   resources?: AppServiceResources;
   gpuAccess?: boolean;
+  ideType?: ServiceIdeType;
   env: AppServiceEnvVar[];
   domains: AppServiceDomain[];
   traefikRules: TraefikMiddlewareRule[];
   certificates: AppServiceCertificate[];
   cronJobs?: AppServiceCronJob[];
+  webhooks?: AppServiceWebhook[];
   git: {
     remoteUrl: string;
     branch: string;
+    tokenOnlyOnPush?: boolean;
   };
   createdAt: number;
   updatedAt: number;
@@ -165,6 +199,7 @@ export interface AppServiceDetails extends AppServiceRecord {
   activePorts: AppServiceActivePort[];
   resources: AppServiceResources;
   gpuAccess: boolean;
+  ideType: ServiceIdeType;
   hostHardware?: HostHardwareInfo;
   workspaceName: string;
   networkName: string;
@@ -196,6 +231,7 @@ export interface UpdateAppServiceInput {
   replicas?: number;
   resources?: Partial<AppServiceResources>;
   gpuAccess?: boolean;
+  ideType?: ServiceIdeType;
   exportedPorts?: Array<{
     id?: string;
     containerPort: number;
@@ -216,6 +252,11 @@ export interface GitStatusInfo {
   isRepo: boolean;
   branch: string;
   remoteUrl: string;
+  savedRemoteUrl: string;
+  remoteMismatch: boolean;
+  tokenOnlyOnPush: boolean;
+  hasGlobalToken: boolean;
+  allowedTokenHost: string;
   changes: { code: string; file: string }[];
   commits: { hash: string; message: string; date: string }[];
   branches: string[];
@@ -980,7 +1021,9 @@ export async function listAppServices(rawWorkspaceId: string): Promise<AppServic
       activePorts: inspected.activePorts,
       resources: normalizeAppServiceResources(rec.resources, false),
       gpuAccess: Boolean(rec.gpuAccess),
+      ideType: normalizeServiceIdeType(rec.ideType),
       cronJobs: Array.isArray(rec.cronJobs) ? rec.cronJobs : [],
+      webhooks: Array.isArray(rec.webhooks) ? rec.webhooks : [],
       workspaceName: workspace.name,
       networkName: workspace.networkGroup.name,
       exists: inspected.exists,
@@ -1023,6 +1066,30 @@ function toFastMeta(record: AppServiceRecord): AppServiceFastMeta {
  * Leitura ultrarrápida (<0.1ms) direto do LMDB sem chamadas à API Docker.
  * Ideal para operações de arquivos e LSP na IDE.
  */
+let cachedInjectedIdeSpec: AppServiceContainerSpec | null | undefined = undefined;
+
+function getInjectedIdeServiceSpec(): AppServiceContainerSpec | null {
+  if (cachedInjectedIdeSpec !== undefined) {
+    return cachedInjectedIdeSpec;
+  }
+  const raw = process.env.IDE_SERVICE_SPEC_JSON?.trim();
+  if (!raw) {
+    cachedInjectedIdeSpec = null;
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as AppServiceContainerSpec;
+    if (parsed && parsed.id && parsed.workspaceId && parsed.workDir) {
+      cachedInjectedIdeSpec = parsed;
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  cachedInjectedIdeSpec = null;
+  return null;
+}
+
 export function getAppServiceFastMeta(
   rawWorkspaceId: string,
   rawServiceId: string
@@ -1031,6 +1098,20 @@ export function getAppServiceFastMeta(
   const serviceId = assertValidServiceId(rawServiceId);
   if (!workspaceId) {
     throw new RouteError(400, "ID de workspace inválido.");
+  }
+  const injected = getInjectedIdeServiceSpec();
+  if (injected) {
+    if (injected.id !== serviceId || injected.workspaceId.toLowerCase() !== workspaceId) {
+      throw new RouteError(403, "Serviço fora do escopo deste container IDE.");
+    }
+    return {
+      id: injected.id,
+      workspaceId: injected.workspaceId,
+      name: injected.name,
+      slug: injected.slug,
+      workDir: injected.workDir,
+      containerWorkDir: injected.containerWorkDir || DEFAULT_CONTAINER_WORKDIR,
+    };
   }
   const record = getDb().get(serviceDbKey(workspaceId, serviceId));
   if (!record) {
@@ -1047,6 +1128,20 @@ export function findAppServiceFastMetaByServiceId(
   rawServiceId: string
 ): AppServiceFastMeta {
   const serviceId = assertValidServiceId(rawServiceId);
+  const injected = getInjectedIdeServiceSpec();
+  if (injected) {
+    if (injected.id !== serviceId) {
+      throw new RouteError(403, "Serviço fora do escopo deste container IDE.");
+    }
+    return {
+      id: injected.id,
+      workspaceId: injected.workspaceId,
+      name: injected.name,
+      slug: injected.slug,
+      workDir: injected.workDir,
+      containerWorkDir: injected.containerWorkDir || DEFAULT_CONTAINER_WORKDIR,
+    };
+  }
   const db = getDb();
 
   const cachedWsId = serviceWorkspaceIndex.get(serviceId);
@@ -1078,12 +1173,24 @@ export interface AppServiceContainerSpec {
   containerWorkDir: string;
   env: AppServiceEnvVar[];
   networkName: string;
+  ideType: ServiceIdeType;
 }
 
 export function getAppServiceContainerSpecByServiceId(
   rawServiceId: string
 ): AppServiceContainerSpec {
-  const meta = findAppServiceFastMetaByServiceId(rawServiceId);
+  const serviceId = assertValidServiceId(rawServiceId);
+  const injected = getInjectedIdeServiceSpec();
+  if (injected) {
+    if (injected.id !== serviceId) {
+      throw new RouteError(403, "Serviço fora do escopo deste container IDE.");
+    }
+    return {
+      ...injected,
+      ideType: normalizeServiceIdeType(injected.ideType),
+    };
+  }
+  const meta = findAppServiceFastMetaByServiceId(serviceId);
   const record = getDb().get(serviceDbKey(meta.workspaceId, meta.id));
   if (!record) {
     throw new RouteError(404, "Serviço não encontrado.");
@@ -1100,6 +1207,7 @@ export function getAppServiceContainerSpecByServiceId(
     containerWorkDir: record.containerWorkDir || DEFAULT_CONTAINER_WORKDIR,
     env: Array.isArray(record.env) ? record.env : [],
     networkName: ws.networkGroup.name,
+    ideType: normalizeServiceIdeType(record.ideType),
   };
 }
 
@@ -1139,6 +1247,8 @@ export async function getAppServiceById(
     activePorts: inspected.activePorts,
     resources: normalizeAppServiceResources(record.resources, false),
     gpuAccess: Boolean(record.gpuAccess),
+    ideType: normalizeServiceIdeType(record.ideType),
+    webhooks: Array.isArray(record.webhooks) ? record.webhooks : [],
     hostHardware,
     cronJobs: Array.isArray(record.cronJobs) ? record.cronJobs : [],
     workspaceName: workspace.name,
@@ -1264,6 +1374,10 @@ export async function updateAppService(
   const nextGpuAccess =
     input.gpuAccess !== undefined ? Boolean(input.gpuAccess) : Boolean(existing.gpuAccess);
 
+  const prevIdeType = normalizeServiceIdeType(existing.ideType);
+  const nextIdeType =
+    input.ideType !== undefined ? normalizeServiceIdeType(input.ideType) : prevIdeType;
+
   const updated: AppServiceRecord = {
     ...existing,
     name: nextName,
@@ -1275,6 +1389,7 @@ export async function updateAppService(
     exportedPorts: nextExportedPorts,
     resources: nextResources,
     gpuAccess: nextGpuAccess,
+    ideType: nextIdeType,
     env: Array.isArray(input.env)
       ? input.env
           .map((e) => ({
@@ -1330,6 +1445,18 @@ export async function updateAppService(
   await db.put(key, updated);
   await removeLegacyTraefikYaml(updated.id);
 
+  if (prevIdeType !== nextIdeType) {
+    const oldIdeAppName = `starlight_${existing.workspaceId}_ide_app_${existing.id}`;
+    await docker.getContainer(oldIdeAppName).remove({ force: true }).catch(() => {});
+  }
+
+  void dispatchAppServiceWebhooks(
+    workspace.id,
+    serviceId,
+    "service.update",
+    `Configurações do serviço "${updated.name}" atualizadas.`
+  );
+
   return await getAppServiceById(workspace.id, serviceId);
 }
 
@@ -1345,6 +1472,10 @@ async function createAndStartAppContainers(
   );
   if (usesCloudflarePlugin) {
     await ensureTraefikCloudflarePluginEnabled().catch(() => {});
+  }
+
+  if (record.domains.length > 0 && networkName) {
+    await ensureTraefikConnectedToNetwork(networkName);
   }
 
   const replicas = normalizeReplicas(record.replicas, false);
@@ -1511,6 +1642,7 @@ export async function toggleAppService(
       inspected.existingContainerNames.map(async (cName) => {
         const info = await inspectContainerOptional(cName);
         if (info && info.State?.Running) {
+          if (info.Id) markContainerManualStop(info.Id);
           try {
             await docker.getContainer(cName).stop({ t: 10 });
           } catch (err: any) {
@@ -1536,9 +1668,14 @@ export async function toggleAppService(
   );
 
   if (needsRecreate) {
+    if (recreate) {
+      markServiceRecreating(serviceId);
+    }
     await Promise.all(
       inspected.existingContainerNames.map(async (cName) => {
         try {
+          const info = await inspectContainerOptional(cName);
+          if (info?.Id) markContainerSuppressedDie(info.Id);
           await docker.getContainer(cName).remove({ force: true });
         } catch (err: any) {
           if (err?.statusCode !== 404) {
@@ -1593,6 +1730,8 @@ export async function deleteAppService(
   const existingNames = await listExistingServiceContainerNames(record);
   for (const cName of existingNames) {
     try {
+      const info = await inspectContainerOptional(cName);
+      if (info?.Id) markContainerSuppressedDie(info.Id);
       await docker.getContainer(cName).remove({ force: true });
     } catch (err: any) {
       if (err?.statusCode !== 404) {
@@ -1604,12 +1743,13 @@ export async function deleteAppService(
     }
   }
 
-  // Remove também o container auxiliar de terminal da IDE, se existir
+  // Remove também os containers auxiliares da IDE (runtime shell + servidor IDE), se existirem
   const ideContainer = `starlight_${workspace.id}_ide_${serviceId}`;
-  await docker
-    .getContainer(ideContainer)
-    .remove({ force: true })
-    .catch(() => {});
+  const ideServerContainer = `starlight_${workspace.id}_ide_app_${serviceId}`;
+  await Promise.all([
+    docker.getContainer(ideContainer).remove({ force: true }).catch(() => {}),
+    docker.getContainer(ideServerContainer).remove({ force: true }).catch(() => {}),
+  ]);
 
   await fsp.rm(traefikFilePath(record.id), { force: true }).catch(() => {});
 
@@ -2070,44 +2210,35 @@ export async function deleteAppServiceCertificate(
 }
 
 // =============================
-// GERENCIADOR GIT
+// GERENCIADOR GIT (CONTAINER ISOLADO SEM PRIVILÉGIOS)
 // =============================
 
-async function runGit(
-  cwd: string,
-  args: string[],
-  useGlobalAuth: boolean = false
-): Promise<{ stdout: string; stderr: string }> {
-  const globalGit = getGlobalGitSettingsRaw();
-  const finalArgs: string[] = [];
-
-  if (useGlobalAuth && globalGit.accessToken) {
-    const authUser = globalGit.userName || "x-access-token";
-    const basic = Buffer.from(`${authUser}:${globalGit.accessToken}`, "utf8").toString("base64");
-    finalArgs.push("-c", `http.extraHeader=AUTHORIZATION: Basic ${basic}`);
+function validateSafeGitBranch(rawBranch: string): string {
+  const branch = (rawBranch || "").trim();
+  if (!branch) return "";
+  if (
+    branch.startsWith("-") ||
+    branch.includes("..") ||
+    branch.includes("\0") ||
+    /[\s~^:?*[\]\\]/.test(branch)
+  ) {
+    throw new RouteError(400, "Nome de branch Git inválido.");
   }
-  finalArgs.push(...args);
+  return branch;
+}
 
+async function readActualOriginRemoteUrl(workDir: string): Promise<string> {
   try {
-    const res = await execFileAsync("git", finalArgs, {
-      cwd,
-      timeout: 30000,
-      signal: getShutdownAbortSignal(),
-      env: {
-        ...process.env,
-        GIT_TERMINAL_PROMPT: "0",
-      },
+    const res = await runIsolatedGit({
+      workDir,
+      args: ["remote", "get-url", "origin"],
+      allowNetwork: false,
+      readOnly: true,
+      timeoutMs: 15_000,
     });
-    return { stdout: res.stdout || "", stderr: res.stderr || "" };
-  } catch (err: any) {
-    let msg = [err?.stderr, err?.stdout, err?.message]
-      .filter((s) => typeof s === "string" && s.trim().length > 0)
-      .join("\n")
-      .trim();
-    if (globalGit.accessToken && msg.includes(globalGit.accessToken)) {
-      msg = msg.split(globalGit.accessToken).join("***");
-    }
-    throw new RouteError(400, msg || "Erro ao executar comando git.");
+    return res.stdout.trim();
+  } catch {
+    return "";
   }
 }
 
@@ -2120,6 +2251,10 @@ export async function getAppServiceGitStatus(
   const record = getDb().get(serviceDbKey(workspaceId, serviceId));
   if (!record) throw new RouteError(404, "Serviço não encontrado.");
 
+  const globalGit = getGlobalGitSettingsRaw();
+  const savedRemoteUrl = (record.git.remoteUrl || "").trim();
+  const tokenOnlyOnPush = record.git.tokenOnlyOnPush !== false;
+
   await fsp.mkdir(record.workDir, { recursive: true });
   const isRepo = fs.existsSync(path.join(record.workDir, ".git"));
 
@@ -2127,81 +2262,40 @@ export async function getAppServiceGitStatus(
     return {
       isRepo: false,
       branch: record.git.branch || "main",
-      remoteUrl: record.git.remoteUrl || "",
+      remoteUrl: savedRemoteUrl,
+      savedRemoteUrl,
+      remoteMismatch: false,
+      tokenOnlyOnPush,
+      hasGlobalToken: globalGit.accessToken.length > 0,
+      allowedTokenHost: globalGit.allowedHost,
       changes: [],
       commits: [],
       branches: [],
     };
   }
 
-  let branch = record.git.branch || "main";
-  let remoteUrl = record.git.remoteUrl || "";
-  const changes: { code: string; file: string }[] = [];
-  const commits: { hash: string; message: string; date: string }[] = [];
-  const branches: string[] = [];
-
-  try {
-    const bRes = await runGit(record.workDir, ["rev-parse", "--abbrev-ref", "HEAD"]);
-    if (bRes.stdout.trim()) branch = bRes.stdout.trim();
-  } catch {
-    // Repositório recém-inicializado sem commit ainda
-  }
-
-  try {
-    const rRes = await runGit(record.workDir, ["remote", "get-url", "origin"]);
-    if (rRes.stdout.trim()) remoteUrl = rRes.stdout.trim();
-  } catch {
-    // Sem remote origin configurado
-  }
-
-  try {
-    const sRes = await runGit(record.workDir, ["status", "--porcelain"]);
-    for (const line of sRes.stdout.split("\n")) {
-      if (line.length < 4) continue;
-      changes.push({
-        code: line.slice(0, 2).trim() || "??",
-        file: line.slice(3).trim(),
-      });
-    }
-  } catch {
-    // ignore
-  }
-
-  try {
-    const lRes = await runGit(record.workDir, [
-      "log",
-      "-n",
-      "10",
-      "--pretty=format:%h|%s|%ci",
-    ]);
-    for (const line of lRes.stdout.split("\n")) {
-      if (!line.trim()) continue;
-      const [hash, message, date] = line.split("|");
-      if (hash) commits.push({ hash, message: message || "", date: date || "" });
-    }
-  } catch {
-    // Sem commits ainda
-  }
-
-  try {
-    const brRes = await runGit(record.workDir, [
-      "branch",
-      "--format=%(refname:short)",
-    ]);
-    for (const line of brRes.stdout.split("\n")) {
-      if (line.trim()) branches.push(line.trim());
-    }
-  } catch {
-    // ignore
-  }
+  const snapshot = await runIsolatedGitStatusBatch(record.workDir);
+  const branch = snapshot.branch || record.git.branch || "main";
+  const remoteUrl = snapshot.remoteUrl || savedRemoteUrl;
+  const remoteMismatch = Boolean(
+    savedRemoteUrl &&
+      snapshot.remoteUrl &&
+      normalizeComparableRemoteUrl(savedRemoteUrl) !==
+        normalizeComparableRemoteUrl(snapshot.remoteUrl)
+  );
 
   return {
     isRepo: true,
     branch,
     remoteUrl,
-    changes,
-    commits,
-    branches,
+    savedRemoteUrl,
+    remoteMismatch,
+    tokenOnlyOnPush,
+    hasGlobalToken: globalGit.accessToken.length > 0,
+    allowedTokenHost: globalGit.allowedHost,
+    changes: snapshot.changes,
+    commits: snapshot.commits,
+    branches: snapshot.branches,
   };
 }
 
@@ -2209,10 +2303,21 @@ export async function runAppServiceGitAction(
   rawWorkspaceId: string,
   rawServiceId: string,
   input: {
-    action: "init" | "clone" | "fetch" | "pull" | "push" | "commit" | "checkout" | "setRemote";
+    action:
+      | "init"
+      | "clone"
+      | "fetch"
+      | "pull"
+      | "push"
+      | "commit"
+      | "checkout"
+      | "setRemote"
+      | "setTokenPolicy";
     remoteUrl?: string;
     branch?: string;
     message?: string;
+    tokenOnlyOnPush?: boolean;
+    sendToken?: boolean;
   }
 ): Promise<{ output: string; status: GitStatusInfo }> {
   const workspaceId = assertValidWorkspaceId(rawWorkspaceId);
@@ -2223,31 +2328,50 @@ export async function runAppServiceGitAction(
   if (!record) throw new RouteError(404, "Serviço não encontrado.");
 
   await fsp.mkdir(record.workDir, { recursive: true });
+  const tokenOnlyOnPush = record.git.tokenOnlyOnPush !== false;
   let output = "";
 
-  if (input.action === "init") {
-    const res = await runGit(record.workDir, ["init"]);
+  if (input.action === "setTokenPolicy") {
+    const nextTokenOnlyOnPush = input.tokenOnlyOnPush !== false;
+    await db.put(key, {
+      ...record,
+      git: {
+        ...record.git,
+        tokenOnlyOnPush: nextTokenOnlyOnPush,
+      },
+      updatedAt: Date.now(),
+    });
+    output = nextTokenOnlyOnPush
+      ? "Política de token atualizada: enviar token apenas ao editar o repositório (Push). Clone, Fetch e Pull não enviam token."
+      : "Política de token atualizada: enviar token também em Clone, Fetch e Pull (restrito ao host configurado).";
+  } else if (input.action === "init") {
+    const res = await runIsolatedGit({
+      workDir: record.workDir,
+      args: ["init"],
+      allowNetwork: false,
+    });
     output = (res.stdout + "\n" + res.stderr).trim();
     if (input.remoteUrl && input.remoteUrl.trim()) {
-      await runGit(record.workDir, ["remote", "add", "origin", input.remoteUrl.trim()]).catch(
-        async () => {
-          await runGit(record.workDir, [
-            "remote",
-            "set-url",
-            "origin",
-            input.remoteUrl!.trim(),
-          ]);
-        }
-      );
+      const safeUrl = validateSafeGitRemoteUrl(input.remoteUrl);
+      await runIsolatedGit({
+        workDir: record.workDir,
+        args: ["remote", "add", "origin", "--", safeUrl],
+        allowNetwork: false,
+      }).catch(async () => {
+        await runIsolatedGit({
+          workDir: record.workDir,
+          args: ["remote", "set-url", "origin", "--", safeUrl],
+          allowNetwork: false,
+        });
+      });
       await db.put(key, {
         ...record,
-        git: { ...record.git, remoteUrl: input.remoteUrl.trim() },
+        git: { ...record.git, remoteUrl: safeUrl },
         updatedAt: Date.now(),
       });
     }
   } else if (input.action === "clone") {
-    const url = (input.remoteUrl || "").trim();
-    if (!url) throw new RouteError(400, "Informe a URL do repositório Git para clonar.");
+    const url = validateSafeGitRemoteUrl(input.remoteUrl || "");
     const existingEntries = (await fsp.readdir(record.workDir)).filter((e) => e !== ".certs");
     if (existingEntries.length > 0) {
       throw new RouteError(
@@ -2255,28 +2379,56 @@ export async function runAppServiceGitAction(
         "A pasta do serviço não está vazia. Use Init + Remote ou limpe os arquivos antes de clonar."
       );
     }
-    const args = ["clone"];
-    if (input.branch && input.branch.trim()) {
-      args.push("-b", input.branch.trim());
+
+    const safeBranch = validateSafeGitBranch(input.branch || "");
+    const shouldSendToken =
+      typeof input.sendToken === "boolean" ? input.sendToken : !tokenOnlyOnPush;
+
+    let authArgs: string[] = [];
+    let secretsToRedact: string[] = [];
+    if (shouldSendToken) {
+      const scoped = buildScopedGitAuthArgs({ targetRemoteUrl: url });
+      authArgs = scoped.args;
+      secretsToRedact = scoped.secretsToRedact;
     }
-    args.push(url, ".");
-    const res = await runGit(record.workDir, args, true);
+
+    const args = ["clone"];
+    if (safeBranch) {
+      args.push("-b", safeBranch);
+    }
+    args.push("--", url, ".");
+
+    const res = await runIsolatedGit({
+      workDir: record.workDir,
+      args,
+      allowNetwork: true,
+      authArgs,
+      secretsToRedact,
+    });
     output = (res.stdout + "\n" + res.stderr).trim() || "Repositório clonado.";
     await db.put(key, {
       ...record,
       git: {
+        ...record.git,
         remoteUrl: url,
-        branch: (input.branch || record.git.branch || "main").trim(),
+        branch: safeBranch || record.git.branch || "main",
       },
       updatedAt: Date.now(),
     });
   } else if (input.action === "setRemote") {
-    const url = (input.remoteUrl || "").trim();
-    if (!url) throw new RouteError(400, "Informe a URL do remote origin.");
+    const url = validateSafeGitRemoteUrl(input.remoteUrl || "");
     try {
-      await runGit(record.workDir, ["remote", "set-url", "origin", url]);
+      await runIsolatedGit({
+        workDir: record.workDir,
+        args: ["remote", "set-url", "origin", "--", url],
+        allowNetwork: false,
+      });
     } catch {
-      await runGit(record.workDir, ["remote", "add", "origin", url]);
+      await runIsolatedGit({
+        workDir: record.workDir,
+        args: ["remote", "add", "origin", "--", url],
+        allowNetwork: false,
+      });
     }
     await db.put(key, {
       ...record,
@@ -2285,14 +2437,68 @@ export async function runAppServiceGitAction(
     });
     output = `Remote origin configurado para ${url}`;
   } else if (input.action === "fetch") {
-    const res = await runGit(record.workDir, ["fetch", "--all", "--prune"], true);
+    const actualOrigin = await readActualOriginRemoteUrl(record.workDir);
+    if (!actualOrigin) {
+      throw new RouteError(400, "Nenhum remote 'origin' configurado neste repositório.");
+    }
+    validateSafeGitRemoteUrl(actualOrigin);
+
+    const shouldSendToken =
+      typeof input.sendToken === "boolean" ? input.sendToken : !tokenOnlyOnPush;
+
+    let authArgs: string[] = [];
+    let secretsToRedact: string[] = [];
+    if (shouldSendToken) {
+      const scoped = buildScopedGitAuthArgs({
+        targetRemoteUrl: actualOrigin,
+        expectedSavedRemoteUrl: record.git.remoteUrl,
+      });
+      authArgs = scoped.args;
+      secretsToRedact = scoped.secretsToRedact;
+    }
+
+    const res = await runIsolatedGit({
+      workDir: record.workDir,
+      args: ["fetch", "--prune", "origin"],
+      allowNetwork: true,
+      authArgs,
+      secretsToRedact,
+    });
     output = (res.stdout + "\n" + res.stderr).trim() || "Fetch concluído.";
   } else if (input.action === "pull") {
-    const args = ["pull"];
-    if (input.branch && input.branch.trim()) {
-      args.push("origin", input.branch.trim());
+    const actualOrigin = await readActualOriginRemoteUrl(record.workDir);
+    if (!actualOrigin) {
+      throw new RouteError(400, "Nenhum remote 'origin' configurado neste repositório.");
     }
-    const res = await runGit(record.workDir, args, true);
+    validateSafeGitRemoteUrl(actualOrigin);
+
+    const shouldSendToken =
+      typeof input.sendToken === "boolean" ? input.sendToken : !tokenOnlyOnPush;
+
+    let authArgs: string[] = [];
+    let secretsToRedact: string[] = [];
+    if (shouldSendToken) {
+      const scoped = buildScopedGitAuthArgs({
+        targetRemoteUrl: actualOrigin,
+        expectedSavedRemoteUrl: record.git.remoteUrl,
+      });
+      authArgs = scoped.args;
+      secretsToRedact = scoped.secretsToRedact;
+    }
+
+    const safeBranch = validateSafeGitBranch(input.branch || "");
+    const args = ["pull", "origin"];
+    if (safeBranch) {
+      args.push(safeBranch);
+    }
+
+    const res = await runIsolatedGit({
+      workDir: record.workDir,
+      args,
+      allowNetwork: true,
+      authArgs,
+      secretsToRedact,
+    });
     output = (res.stdout + "\n" + res.stderr).trim() || "Pull concluído.";
   } else if (input.action === "commit") {
     const msg = (input.message || "").trim();
@@ -2300,42 +2506,94 @@ export async function runAppServiceGitAction(
     const globalGit = getGlobalGitSettingsRaw();
     const gitUser = globalGit.userName || "Starlight Panel";
     const gitEmail = globalGit.userEmail || "panel@starlight.local";
-    await runGit(record.workDir, ["add", "-A"]);
-    const res = await runGit(record.workDir, [
-      "-c",
-      `user.name=${gitUser}`,
-      "-c",
-      `user.email=${gitEmail}`,
-      "commit",
-      "-m",
-      msg,
-    ]);
+    await runIsolatedGit({
+      workDir: record.workDir,
+      args: ["add", "-A"],
+      allowNetwork: false,
+    });
+    const res = await runIsolatedGit({
+      workDir: record.workDir,
+      args: [
+        "-c",
+        `user.name=${gitUser}`,
+        "-c",
+        `user.email=${gitEmail}`,
+        "commit",
+        "-m",
+        msg,
+      ],
+      allowNetwork: false,
+    });
     output = (res.stdout + "\n" + res.stderr).trim();
   } else if (input.action === "push") {
-    const args = ["push"];
-    if (input.branch && input.branch.trim()) {
-      args.push("-u", "origin", input.branch.trim());
+    const actualOrigin = await readActualOriginRemoteUrl(record.workDir);
+    if (!actualOrigin) {
+      throw new RouteError(400, "Nenhum remote 'origin' configurado neste repositório.");
     }
-    const res = await runGit(record.workDir, args, true);
+    validateSafeGitRemoteUrl(actualOrigin);
+
+    const shouldSendToken = input.sendToken !== false;
+    let authArgs: string[] = [];
+    let secretsToRedact: string[] = [];
+    if (shouldSendToken) {
+      const scoped = buildScopedGitAuthArgs({
+        targetRemoteUrl: actualOrigin,
+        expectedSavedRemoteUrl: record.git.remoteUrl,
+      });
+      authArgs = scoped.args;
+      secretsToRedact = scoped.secretsToRedact;
+    }
+
+    const safeBranch = validateSafeGitBranch(input.branch || "");
+    const args = ["push"];
+    if (safeBranch) {
+      args.push("-u", "origin", safeBranch);
+    } else {
+      args.push("origin");
+    }
+
+    const res = await runIsolatedGit({
+      workDir: record.workDir,
+      args,
+      allowNetwork: true,
+      authArgs,
+      secretsToRedact,
+    });
     output = (res.stdout + "\n" + res.stderr).trim() || "Push concluído.";
   } else if (input.action === "checkout") {
-    const branch = (input.branch || "").trim();
-    if (!branch) throw new RouteError(400, "Informe o nome da branch.");
+    const safeBranch = validateSafeGitBranch(input.branch || "");
+    if (!safeBranch) throw new RouteError(400, "Informe o nome da branch.");
     try {
-      const res = await runGit(record.workDir, ["checkout", branch]);
+      const res = await runIsolatedGit({
+        workDir: record.workDir,
+        args: ["checkout", safeBranch],
+        allowNetwork: false,
+      });
       output = (res.stdout + "\n" + res.stderr).trim();
     } catch {
-      const res = await runGit(record.workDir, ["checkout", "-b", branch]);
+      const res = await runIsolatedGit({
+        workDir: record.workDir,
+        args: ["checkout", "-b", safeBranch],
+        allowNetwork: false,
+      });
       output = (res.stdout + "\n" + res.stderr).trim();
     }
     await db.put(key, {
       ...record,
-      git: { ...record.git, branch },
+      git: { ...record.git, branch: safeBranch },
       updatedAt: Date.now(),
     });
   }
 
   const status = await getAppServiceGitStatus(workspaceId, serviceId);
+  if (["clone", "pull", "push", "commit", "checkout"].includes(input.action)) {
+    void dispatchAppServiceWebhooks(
+      workspaceId,
+      serviceId,
+      "service.git",
+      `Ação Git "${input.action}" concluída na branch ${status.branch}.`
+    );
+  }
   return { output, status };
 }
 
@@ -2723,7 +2981,549 @@ export async function runAppServiceCronJob(
     updatedAt: now,
   });
 
+  void dispatchAppServiceWebhooks(
+    workspaceId,
+    serviceId,
+    "service.cron",
+    `Cron "${job.name}" finalizado (${status}): ${output.slice(0, 240)}`
+  );
+
   return updatedJob;
+}
+
+// =============================
+// MÓDULO WEBHOOK (MÚLTIPLAS URLS + DISCORD EMBED)
+// =============================
+
+export function listAppServiceWebhooks(
+  rawWorkspaceId: string,
+  rawServiceId: string
+): AppServiceWebhook[] {
+  const workspaceId = assertValidWorkspaceId(rawWorkspaceId);
+  const serviceId = assertValidServiceId(rawServiceId);
+  const record = getDb().get(serviceDbKey(workspaceId, serviceId));
+  if (!record) throw new RouteError(404, "Serviço não encontrado.");
+  return Array.isArray(record.webhooks) ? record.webhooks : [];
+}
+
+export async function createAppServiceWebhook(
+  rawWorkspaceId: string,
+  rawServiceId: string,
+  input: {
+    name: string;
+    urls: string[];
+    enabled?: boolean;
+    events?: string[];
+    discordMode?: boolean;
+    discord?: Partial<DiscordWebhookConfig>;
+  }
+): Promise<AppServiceWebhook> {
+  const workspaceId = assertValidWorkspaceId(rawWorkspaceId);
+  const serviceId = assertValidServiceId(rawServiceId);
+  const db = getDb();
+  const key = serviceDbKey(workspaceId, serviceId);
+  const record = db.get(key);
+  if (!record) throw new RouteError(404, "Serviço não encontrado.");
+
+  const name = (input.name || "").trim();
+  if (name.length < 1 || name.length > 80) {
+    throw new RouteError(400, "Informe um nome válido para o webhook (1–80 caracteres).");
+  }
+
+  const urls = normalizeWebhookUrls(input.urls);
+  const events = normalizeWebhookEvents(input.events);
+  const discordMode = Boolean(input.discordMode);
+  const discord = normalizeDiscordWebhookConfig(input.discord);
+
+  const now = Date.now();
+  const webhook: AppServiceWebhook = {
+    id: generateUuidV7Compact(),
+    name,
+    urls,
+    enabled: input.enabled !== false,
+    events,
+    discordMode,
+    discord,
+    lastSentAt: null,
+    lastStatus: "never",
+    lastResult: "",
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const existing = Array.isArray(record.webhooks) ? record.webhooks : [];
+  await db.put(key, {
+    ...record,
+    webhooks: [webhook, ...existing],
+    updatedAt: now,
+  });
+
+  return webhook;
+}
+
+export async function updateAppServiceWebhook(
+  rawWorkspaceId: string,
+  rawServiceId: string,
+  input: {
+    webhookId: string;
+    name?: string;
+    urls?: string[];
+    enabled?: boolean;
+    events?: string[];
+    discordMode?: boolean;
+    discord?: Partial<DiscordWebhookConfig>;
+  }
+): Promise<AppServiceWebhook> {
+  const workspaceId = assertValidWorkspaceId(rawWorkspaceId);
+  const serviceId = assertValidServiceId(rawServiceId);
+  const db = getDb();
+  const key = serviceDbKey(workspaceId, serviceId);
+  const record = db.get(key);
+  if (!record) throw new RouteError(404, "Serviço não encontrado.");
+
+  const webhooks = Array.isArray(record.webhooks) ? record.webhooks : [];
+  const target = webhooks.find((w) => w.id === input.webhookId);
+  if (!target) throw new RouteError(404, "Webhook não encontrado.");
+
+  const nextName = input.name !== undefined ? input.name.trim() : target.name;
+  if (nextName.length < 1 || nextName.length > 80) {
+    throw new RouteError(400, "Informe um nome válido para o webhook (1–80 caracteres).");
+  }
+
+  const nextUrls =
+    input.urls !== undefined ? normalizeWebhookUrls(input.urls) : target.urls;
+  const nextEvents =
+    input.events !== undefined ? normalizeWebhookEvents(input.events) : target.events;
+  const nextDiscordMode =
+    input.discordMode !== undefined ? Boolean(input.discordMode) : target.discordMode;
+  const nextDiscord =
+    input.discord !== undefined
+      ? normalizeDiscordWebhookConfig(input.discord, target.discord)
+      : target.discord;
+
+  const now = Date.now();
+  const updated: AppServiceWebhook = {
+    ...target,
+    name: nextName,
+    urls: nextUrls,
+    enabled: input.enabled !== undefined ? Boolean(input.enabled) : target.enabled,
+    events: nextEvents,
+    discordMode: nextDiscordMode,
+    discord: nextDiscord,
+    updatedAt: now,
+  };
+
+  await db.put(key, {
+    ...record,
+    webhooks: webhooks.map((w) => (w.id === target.id ? updated : w)),
+    updatedAt: now,
+  });
+
+  return updated;
+}
+
+export async function deleteAppServiceWebhook(
+  rawWorkspaceId: string,
+  rawServiceId: string,
+  webhookId: string
+): Promise<{ id: string; deleted: true }> {
+  const workspaceId = assertValidWorkspaceId(rawWorkspaceId);
+  const serviceId = assertValidServiceId(rawServiceId);
+  const db = getDb();
+  const key = serviceDbKey(workspaceId, serviceId);
+  const record = db.get(key);
+  if (!record) throw new RouteError(404, "Serviço não encontrado.");
+
+  const webhooks = Array.isArray(record.webhooks) ? record.webhooks : [];
+  if (!webhooks.some((w) => w.id === webhookId)) {
+    throw new RouteError(404, "Webhook não encontrado.");
+  }
+
+  await db.put(key, {
+    ...record,
+    webhooks: webhooks.filter((w) => w.id !== webhookId),
+    updatedAt: Date.now(),
+  });
+
+  return { id: webhookId, deleted: true };
+}
+
+export async function testAppServiceWebhook(
+  rawWorkspaceId: string,
+  rawServiceId: string,
+  webhookId: string,
+  customDetails?: string
+): Promise<{ webhook: AppServiceWebhook; delivery: WebhookDeliverySummary }> {
+  const workspaceId = assertValidWorkspaceId(rawWorkspaceId);
+  const serviceId = assertValidServiceId(rawServiceId);
+  const db = getDb();
+  const key = serviceDbKey(workspaceId, serviceId);
+  const record = db.get(key);
+  if (!record) throw new RouteError(404, "Serviço não encontrado.");
+
+  const webhooks = Array.isArray(record.webhooks) ? record.webhooks : [];
+  const target = webhooks.find((w) => w.id === webhookId);
+  if (!target) throw new RouteError(404, "Webhook não encontrado.");
+
+  const ws = getWorkspaceRecordFast(workspaceId);
+  const delivery = await deliverWebhookToUrls(target, {
+    event: "service.test",
+    workspaceId: ws.id,
+    workspaceName: ws.name,
+    serviceId: record.id,
+    serviceName: record.name,
+    serviceSlug: record.slug,
+    serviceImage: record.image,
+    details:
+      (customDetails || "").trim() ||
+      `Notificação manual enviada pelo módulo Webhook do serviço "${record.name}".`,
+  });
+
+  const now = Date.now();
+  const latestRecord = db.get(key) || record;
+  const latestWebhooks = Array.isArray(latestRecord.webhooks) ? latestRecord.webhooks : [];
+  const updated: AppServiceWebhook = {
+    ...target,
+    lastSentAt: now,
+    lastStatus: delivery.overallStatus,
+    lastResult: delivery.summary,
+    updatedAt: now,
+  };
+
+  await db.put(key, {
+    ...latestRecord,
+    webhooks: latestWebhooks.map((w) => (w.id === target.id ? updated : w)),
+    updatedAt: now,
+  });
+
+  return { webhook: updated, delivery };
+}
+
+export async function dispatchAppServiceWebhooks(
+  rawWorkspaceId: string,
+  rawServiceId: string,
+  event: WebhookEventType,
+  details?: string,
+  options?: { fallbackEvent?: WebhookEventType }
+): Promise<void> {
+  try {
+    const workspaceId = assertValidWorkspaceId(rawWorkspaceId);
+    const serviceId = assertValidServiceId(rawServiceId);
+    const db = getDb();
+    const key = serviceDbKey(workspaceId, serviceId);
+    const record = db.get(key);
+    if (!record) return;
+
+    const webhooks = Array.isArray(record.webhooks) ? record.webhooks : [];
+    const fallbackEvent = options?.fallbackEvent;
+    const matchedEntries: Array<{ webhook: AppServiceWebhook; effectiveEvent: WebhookEventType }> = [];
+
+    for (const w of webhooks) {
+      if (!w.enabled || !Array.isArray(w.events)) continue;
+      if (w.events.includes(event)) {
+        matchedEntries.push({ webhook: w, effectiveEvent: event });
+      } else if (fallbackEvent && w.events.includes(fallbackEvent)) {
+        matchedEntries.push({ webhook: w, effectiveEvent: fallbackEvent });
+      }
+    }
+    if (matchedEntries.length === 0) return;
+
+    const ws = getWorkspaceRecordFast(workspaceId);
+    const resultsById = new Map<string, { status: "success" | "partial" | "error"; summary: string; ts: number }>();
+
+    await Promise.all(
+      matchedEntries.map(async ({ webhook: wh, effectiveEvent }) => {
+        try {
+          const delivery = await deliverWebhookToUrls(wh, {
+            event: effectiveEvent,
+            workspaceId: ws.id,
+            workspaceName: ws.name,
+            serviceId: record.id,
+            serviceName: record.name,
+            serviceSlug: record.slug,
+            serviceImage: record.image,
+            details: details || "",
+          });
+          resultsById.set(wh.id, {
+            status: delivery.overallStatus,
+            summary: delivery.summary,
+            ts: Date.now(),
+          });
+        } catch (err: any) {
+          resultsById.set(wh.id, {
+            status: "error",
+            summary: err?.message || "Erro ao disparar webhook",
+            ts: Date.now(),
+          });
+        }
+      })
+    );
+
+    const latestRecord = db.get(key);
+    if (!latestRecord || !Array.isArray(latestRecord.webhooks)) return;
+    const now = Date.now();
+    await db.put(key, {
+      ...latestRecord,
+      webhooks: latestRecord.webhooks.map((w) => {
+        const res = resultsById.get(w.id);
+        if (!res) return w;
+        return {
+          ...w,
+          lastSentAt: res.ts,
+          lastStatus: res.status,
+          lastResult: res.summary,
+          updatedAt: res.ts,
+        };
+      }),
+      updatedAt: now,
+    });
+  } catch (err) {
+    console.error("[webhook] Erro ao despachar notificações:", err);
+  }
+}
+
+// ===========================================================
+// WATCHER EM TEMPO REAL NO SOCKET DOCKER (start / die / oom)
+// Notifica webhooks inclusive em crashes e reinícios automáticos
+// ===========================================================
+
+const manualStopContainers = new Map<string, number>();
+const suppressedDieContainers = new Map<string, number>();
+const recreatingServiceIds = new Map<string, number>();
+const oomContainers = new Map<string, number>();
+const lastDieByContainer = new Map<string, { ts: number; exitCode: string; oom: boolean }>();
+
+function pruneExpiringMap<T>(map: Map<string, T>, getTs: (v: T) => number, maxAgeMs: number): void {
+  const cutoff = Date.now() - maxAgeMs;
+  for (const [k, v] of map.entries()) {
+    if (getTs(v) < cutoff) map.delete(k);
+  }
+}
+
+function markContainerManualStop(containerId: string): void {
+  pruneExpiringMap(manualStopContainers, (v) => v, 30_000);
+  manualStopContainers.set(containerId, Date.now());
+}
+
+function markContainerSuppressedDie(containerId: string): void {
+  pruneExpiringMap(suppressedDieContainers, (v) => v, 30_000);
+  suppressedDieContainers.set(containerId, Date.now());
+}
+
+function markServiceRecreating(serviceId: string): void {
+  pruneExpiringMap(recreatingServiceIds, (v) => v, 30_000);
+  recreatingServiceIds.set(serviceId, Date.now());
+}
+
+function handleDockerContainerEvent(ev: any): void {
+  if (!ev || ev.Type !== "container") return;
+  const action = String(ev.Action || "");
+  if (action !== "start" && action !== "die" && action !== "oom") return;
+
+  const actor = ev.Actor || {};
+  const attrs = actor.Attributes || {};
+  const containerId = String(actor.ID || ev.id || "");
+  const workspaceId = String(attrs["starlight.workspace"] || "");
+  const serviceId = String(attrs["starlight.service"] || "");
+  const category = String(attrs["starlight.category"] || "");
+  if (category !== "app" || !workspaceId || !serviceId) return;
+
+  const containerName = String(attrs.name || containerId.slice(0, 12));
+  const replicaId = attrs["starlight.replica.id"] ? ` (réplica #${attrs["starlight.replica.id"]})` : "";
+
+  if (action === "oom") {
+    pruneExpiringMap(oomContainers, (v) => v, 60_000);
+    if (containerId) oomContainers.set(containerId, Date.now());
+    return;
+  }
+
+  if (action === "die") {
+    if (containerId && suppressedDieContainers.has(containerId)) {
+      suppressedDieContainers.delete(containerId);
+      return;
+    }
+
+    const wasManualStop = Boolean(containerId && manualStopContainers.has(containerId));
+    if (containerId) manualStopContainers.delete(containerId);
+
+    const wasOom = Boolean(containerId && oomContainers.has(containerId));
+    if (containerId) oomContainers.delete(containerId);
+
+    const exitCode = String(attrs.exitCode ?? "0");
+    if (containerId) {
+      pruneExpiringMap(lastDieByContainer, (v) => v.ts, 120_000);
+      lastDieByContainer.set(containerId, {
+        ts: Date.now(),
+        exitCode,
+        oom: wasOom,
+      });
+    }
+
+    let details: string;
+    if (wasOom) {
+      details = `Container "${containerName}"${replicaId} encerrado por falta de memória (OOMKilled, exitCode=${exitCode}).`;
+    } else if (wasManualStop) {
+      details = `Container "${containerName}"${replicaId} parado pelo painel (exitCode=${exitCode}).`;
+    } else if (exitCode !== "0") {
+      details = `Container "${containerName}"${replicaId} parou inesperadamente com erro (exitCode=${exitCode}).`;
+    } else {
+      details = `Container "${containerName}"${replicaId} parado (exitCode=0).`;
+    }
+
+    void dispatchAppServiceWebhooks(workspaceId, serviceId, "service.stop", details);
+    return;
+  }
+
+  if (action === "start") {
+    const isRecreate =
+      recreatingServiceIds.has(serviceId) &&
+      Date.now() - (recreatingServiceIds.get(serviceId) || 0) < 30_000;
+    if (isRecreate) {
+      recreatingServiceIds.delete(serviceId);
+      void dispatchAppServiceWebhooks(
+        workspaceId,
+        serviceId,
+        "service.restart",
+        `Container "${containerName}"${replicaId} recriado e reiniciado.`,
+        { fallbackEvent: "service.start" }
+      );
+      return;
+    }
+
+    const prevDie = containerId ? lastDieByContainer.get(containerId) : undefined;
+    const isAutoCrashRestart = Boolean(
+      prevDie &&
+        Date.now() - prevDie.ts < 60_000 &&
+        (prevDie.oom || prevDie.exitCode !== "0")
+    );
+    if (containerId && prevDie) {
+      lastDieByContainer.delete(containerId);
+    }
+
+    if (isAutoCrashRestart && prevDie) {
+      const reason = prevDie.oom
+        ? `OOMKilled (exitCode=${prevDie.exitCode})`
+        : `erro (exitCode=${prevDie.exitCode})`;
+      void dispatchAppServiceWebhooks(
+        workspaceId,
+        serviceId,
+        "service.restart",
+        `Container "${containerName}"${replicaId} reiniciou automaticamente após ${reason}.`,
+        { fallbackEvent: "service.start" }
+      );
+      return;
+    }
+
+    void dispatchAppServiceWebhooks(
+      workspaceId,
+      serviceId,
+      "service.start",
+      `Container "${containerName}"${replicaId} iniciado.`
+    );
+  }
+}
+
+let dockerEventsActive = false;
+let dockerEventsStream: NodeJS.ReadableStream | null = null;
+let dockerEventsReconnectTimer: NodeJS.Timeout | null = null;
+let dockerEventsReconnectDelayMs = 1000;
+
+async function connectDockerEventWatcherLoop(): Promise<void> {
+  if (!dockerEventsActive || getShutdownAbortSignal().aborted) return;
+
+  try {
+    const stream = (await docker.getEvents({
+      filters: {
+        type: ["container"],
+        event: ["start", "die", "oom"],
+        label: ["starlight.category=app"],
+      },
+    })) as NodeJS.ReadableStream;
+
+    if (!dockerEventsActive) {
+      try {
+        (stream as any).destroy?.();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    dockerEventsStream = stream;
+    dockerEventsReconnectDelayMs = 1000;
+    let buffer = "";
+
+    const scheduleReconnect = () => {
+      if (dockerEventsStream === stream) {
+        dockerEventsStream = null;
+      }
+      if (!dockerEventsActive || getShutdownAbortSignal().aborted) return;
+      if (dockerEventsReconnectTimer) return;
+      const delay = dockerEventsReconnectDelayMs;
+      dockerEventsReconnectDelayMs = Math.min(10_000, dockerEventsReconnectDelayMs * 2);
+      dockerEventsReconnectTimer = setTimeout(() => {
+        dockerEventsReconnectTimer = null;
+        void connectDockerEventWatcherLoop();
+      }, delay);
+      dockerEventsReconnectTimer.unref();
+    };
+
+    stream.on("data", (chunk: Buffer | string) => {
+      buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      let nl = buffer.indexOf("\n");
+      while (nl !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line) {
+          try {
+            handleDockerContainerEvent(JSON.parse(line));
+          } catch {
+            // ignora linha malformada
+          }
+        }
+        nl = buffer.indexOf("\n");
+      }
+    });
+
+    stream.on("end", scheduleReconnect);
+    stream.on("close", scheduleReconnect);
+    stream.on("error", scheduleReconnect);
+  } catch (err) {
+    if (!dockerEventsActive || getShutdownAbortSignal().aborted) return;
+    if (!dockerEventsReconnectTimer) {
+      const delay = dockerEventsReconnectDelayMs;
+      dockerEventsReconnectDelayMs = Math.min(10_000, dockerEventsReconnectDelayMs * 2);
+      dockerEventsReconnectTimer = setTimeout(() => {
+        dockerEventsReconnectTimer = null;
+        void connectDockerEventWatcherLoop();
+      }, delay);
+      dockerEventsReconnectTimer.unref();
+    }
+  }
+}
+
+export function startAppServicesDockerEventWatcher(): void {
+  if (dockerEventsActive) return;
+  dockerEventsActive = true;
+  dockerEventsReconnectDelayMs = 1000;
+  registerShutdownHook(stopAppServicesDockerEventWatcher);
+  void connectDockerEventWatcherLoop();
+}
+
+export function stopAppServicesDockerEventWatcher(): void {
+  dockerEventsActive = false;
+  if (dockerEventsReconnectTimer) {
+    clearTimeout(dockerEventsReconnectTimer);
+    dockerEventsReconnectTimer = null;
+  }
+  if (dockerEventsStream) {
+    try {
+      (dockerEventsStream as any).destroy?.();
+    } catch {
+      // ignore
+    }
+    dockerEventsStream = null;
+  }
 }
 
 let cronSchedulerTimer: NodeJS.Timeout | null = null;

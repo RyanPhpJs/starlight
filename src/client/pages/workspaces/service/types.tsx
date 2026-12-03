@@ -64,6 +64,38 @@ export interface AppServiceCronJob {
   updatedAt: number;
 }
 
+export type WebhookEventType =
+  | "service.start"
+  | "service.stop"
+  | "service.restart"
+  | "service.update"
+  | "service.git"
+  | "service.cron"
+  | "service.backup"
+  | "service.test";
+
+export interface DiscordWebhookConfig {
+  title: string;
+  description: string;
+  imageUrl: string;
+  color: string;
+}
+
+export interface AppServiceWebhook {
+  id: string;
+  name: string;
+  urls: string[];
+  enabled: boolean;
+  events: WebhookEventType[];
+  discordMode: boolean;
+  discord: DiscordWebhookConfig;
+  lastSentAt: number | null;
+  lastStatus: "never" | "success" | "partial" | "error";
+  lastResult: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface AppServicePortMapping {
   id: string;
   containerPort: number;
@@ -123,6 +155,8 @@ export interface AppServiceReplicaStatus {
   ipv4: string;
 }
 
+export type ServiceIdeType = "starlight" | "theia";
+
 export interface AppServiceDetails {
   id: string;
   workspaceId: string;
@@ -143,15 +177,18 @@ export interface AppServiceDetails {
   activePorts: AppServiceActivePort[];
   resources?: AppServiceResources;
   gpuAccess?: boolean;
+  ideType?: ServiceIdeType;
   hostHardware?: HostHardwareInfo;
   env: AppServiceEnvVar[];
   domains: AppServiceDomain[];
   traefikRules: TraefikMiddlewareRule[];
   certificates: AppServiceCertificate[];
   cronJobs?: AppServiceCronJob[];
+  webhooks?: AppServiceWebhook[];
   git: {
     remoteUrl: string;
     branch: string;
+    tokenOnlyOnPush?: boolean;
   };
   exists: boolean;
   running: boolean;
@@ -169,6 +206,11 @@ export interface GitStatusInfo {
   isRepo: boolean;
   branch: string;
   remoteUrl: string;
+  savedRemoteUrl?: string;
+  remoteMismatch?: boolean;
+  tokenOnlyOnPush?: boolean;
+  hasGlobalToken?: boolean;
+  allowedTokenHost?: string;
   changes: { code: string; file: string }[];
   commits: { hash: string; message: string; date: string }[];
   branches: string[];
@@ -190,7 +232,8 @@ export type ModuleSlug =
   | "files"
   | "certs"
   | "git"
-  | "backups";
+  | "backups"
+  | "webhooks";
 
 export interface ModuleCardDef {
   slug: ModuleSlug;
@@ -253,6 +296,11 @@ export var MODULE_CARDS: ModuleCardDef[] = [
     slug: "backups",
     title: "Backups",
     desc: "Exporte arquivos (.tar.gz), salve em provedores globais e restaure",
+  },
+  {
+    slug: "webhooks",
+    title: "Webhook",
+    desc: "Envie notificações para múltiplas URLs e Discord com embed personalizado",
   },
 ];
 
@@ -375,6 +423,14 @@ export function ModuleIcon(props: { slug: ModuleSlug }) {
         <polyline points="21 8 21 21 3 21 3 8" />
         <rect x="1" y="3" width="22" height="5" />
         <line x1="10" y1="12" x2="14" y2="12" />
+      </svg>
+    );
+  } else if (props.slug === "webhooks") {
+    // Webhook / Bell notification icon
+    iconEl = (
+      <svg {...svgProps}>
+        <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+        <path d="M13.73 21a2 2 0 0 1-3.46 0" />
       </svg>
     );
   }

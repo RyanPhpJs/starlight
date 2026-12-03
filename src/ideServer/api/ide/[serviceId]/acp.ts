@@ -1,5 +1,5 @@
 import { route, z } from "@app/router";
-import { findAppServiceFastMetaByServiceId } from "../../../../src/sys/appServices";
+import { findAppServiceFastMetaByServiceId } from "../../../../sys/appServices";
 import {
   IDE_ACP_AGENT_PRESETS,
   createIdeAcpSession,
@@ -11,7 +11,7 @@ import {
   restartIdeAcpRuntime,
   saveWorkspaceAcpConfig,
   terminateAcpRuntimeForService,
-} from "../../../../src/sys/ideAcp";
+} from "../../../../sys/ideAcp";
 
 export const get = route({ params: ["serviceId"] }, async ({ params }) => {
   const meta = findAppServiceFastMetaByServiceId(params.serviceId);

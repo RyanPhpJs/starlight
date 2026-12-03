@@ -9,12 +9,65 @@ import { loadServerConfig, PUBLIC_DIR, ROOT_DIR } from "./config";
 import { readdir } from "fs/promises";
 import { join } from "path";
 import { ensurePanelPasswordHashed, requireAuthApi } from "./auth";
-import { startAppServicesCronScheduler } from "./appServices";
-import { attachIdeAcpWebSocketServer } from "./ideAcp";
-import { attachIdeTerminalWebSocketServer } from "./ideTerminal";
-import { attachLspWebSocketServer } from "./lspManager";
+import {
+  startAppServicesCronScheduler,
+  startAppServicesDockerEventWatcher,
+} from "./appServices";
+import { attachIdeWebSocketProxy, mountIdeHttpProxy } from "./ideProxy";
 import { shutdownAllSubprocesses } from "./processManager";
 import { open } from "lmdb";
+
+export class LmdbSessionStore extends session.Store {
+  private db: ReturnType<typeof open>;
+
+  constructor(db: ReturnType<typeof open>) {
+    super();
+    this.db = db;
+  }
+
+  get(sid: string, callback: (err: any, session?: session.SessionData | null) => void): void {
+    try {
+      const record = this.db.get(sid) as
+        | { session?: session.SessionData; expires?: number | null }
+        | undefined;
+      if (!record || !record.session) {
+        callback(null, null);
+        return;
+      }
+      if (record.expires && record.expires <= Date.now()) {
+        this.destroy(sid, () => callback(null, null));
+        return;
+      }
+      callback(null, record.session);
+    } catch (err) {
+      callback(err);
+    }
+  }
+
+  set(sid: string, sess: session.SessionData, callback?: (err?: any) => void): void {
+    try {
+      const maxAge = sess.cookie?.maxAge;
+      const expires = typeof maxAge === "number" ? Date.now() + maxAge : null;
+      this.db
+        .put(sid, { session: sess, expires })
+        .then(() => callback?.(null))
+        .catch((err) => callback?.(err));
+    } catch (err) {
+      callback?.(err);
+    }
+  }
+
+  destroy(sid: string, callback?: (err?: any) => void): void {
+    this.db
+      .remove(sid)
+      .then(() => callback?.(null))
+      .catch((err) => callback?.(err));
+  }
+
+  touch(sid: string, sess: session.SessionData, callback?: () => void): void {
+    this.set(sid, sess, () => callback?.());
+  }
+}
 
 export class Application {
   private app: express.Application;
@@ -39,47 +92,12 @@ export class Application {
     const sessionSecret = configuredSecret || crypto.randomBytes(32).toString("hex");
 
     this.app.disable("x-powered-by");
-    this.app.use(express.json());
-    this.app.use(express.urlencoded({ extended: false }));
 
     const sessionDbDir = join(ROOT_DIR, "db");
     fs.mkdirSync(sessionDbDir, { recursive: true });
     const db = open(join(sessionDbDir, "session.lmdb"), {
       compression: true,
     });
-    class LmdbStore extends session.Store {
-      get(sid: any, callback: any){
-        try {
-          const record = db.get(sid);
-          if(record.expires && record.expires <= Date.now()) {
-            this.destroy(sid, () => callback(null, null))
-          }
-          callback(null, record.session)
-        } catch (err) {
-          callback(err);
-        }
-      }
-      set(sid: any, sess: any, callback: any){
-        try {
-          const maxAge = sess.cookie?.maxAge;
-          const expires = typeof maxAge === 'number' ? Date.now() + maxAge : null;
-          db.put(sid, { session: sess, expires })
-            .then(() => callback(null))
-            .catch((err) => callback(err))
-        } catch (err) {
-          callback(err);
-        }
-      }
-      destroy(sid: any, callback: any){
-        db.remove(sid)
-          .then(() => callback && callback(null))
-          .catch((err) => callback && callback(err))
-      }
-
-      touch(sid: any, sess: any, callback: any) {
-        this.set(sid, sess, callback);
-      }
-    }
 
     this.sessionMiddleware = session({
       name: "starlight_sess_id",
@@ -92,39 +110,12 @@ export class Application {
         secure: true,
         maxAge: 1000 * 60 * 60 * 12,
       },
-      store: new LmdbStore(),
+      store: new LmdbSessionStore(db),
     });
     this.app.use(this.sessionMiddleware);
 
-    this.app.use(
-      "/vendor/monaco",
-      express.static(join(ROOT_DIR, "node_modules", "monaco-editor", "min"), {
-        setHeaders: (res) => {
-          res.setHeader("Cache-Control", "public, max-age=86400");
-        },
-      })
-    );
-
-    this.app.use(
-      "/vendor/onig",
-      express.static(join(ROOT_DIR, "node_modules", "vscode-oniguruma", "release"), {
-        setHeaders: (res, filePath) => {
-          res.setHeader("Cache-Control", "public, max-age=86400");
-          if (filePath.endsWith(".wasm")) {
-            res.setHeader("Content-Type", "application/wasm");
-          }
-        },
-      })
-    );
-
-    this.app.use(
-      "/vendor/grammars",
-      express.static(join(ROOT_DIR, "node_modules", "tm-grammars", "grammars"), {
-        setHeaders: (res) => {
-          res.setHeader("Cache-Control", "public, max-age=86400");
-        },
-      })
-    );
+    // Proxy HTTP autenticado para os containers isolados da IDE (starlight-ide por serviço)
+    mountIdeHttpProxy(this.app);
 
     this.app.use(
       express.static(PUBLIC_DIR, {
@@ -213,10 +204,9 @@ export class Application {
     this.app.use('/api', requireAuthApi, route);
     this.app.use(createPanelRouter());
 
-    attachLspWebSocketServer(server, this.sessionMiddleware);
-    attachIdeTerminalWebSocketServer(server, this.sessionMiddleware);
-    attachIdeAcpWebSocketServer(server, this.sessionMiddleware);
+    attachIdeWebSocketProxy(server, this.sessionMiddleware);
     startAppServicesCronScheduler();
+    startAppServicesDockerEventWatcher();
 
     return server.listen(listenPort, () => {
       console.log(`[panel] Servidor Express HTTPS rodando em https://localhost:${listenPort}`);

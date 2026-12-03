@@ -1,4 +1,5 @@
 import { RouteError } from "@app/router";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -247,7 +248,16 @@ export async function runIdeFormattingTool(
   }
 
   touchIdeSessionActivity(serviceId);
-  const containerInfo = await ensureIdeShellContainer(serviceId);
+  const inIdeContainer = process.env.IDE_RUNNING_IN_CONTAINER === "1";
+  const containerInfo = inIdeContainer
+    ? {
+        containerName: "",
+        containerId: "",
+        image: "",
+        containerWorkDir: meta.containerWorkDir,
+        running: true,
+      }
+    : await ensureIdeShellContainer(serviceId);
   const config =
     configOverride !== undefined
       ? sanitizeFormattingConfig(configOverride)
@@ -261,72 +271,119 @@ export async function runIdeFormattingTool(
     config,
   });
 
-  const container = docker.getContainer(containerInfo.containerName);
-  const exec = await container.exec({
-    Cmd: [
-      "/bin/sh",
-      "-c",
-      'NODE_BIN=$(command -v node 2>/dev/null || echo /opt/starlight-lsp/bin/node); exec "$NODE_BIN" /opt/starlight-lsp/default/tools/code-tools-runner.mjs',
-    ],
-    AttachStdin: true,
-    AttachStdout: true,
-    AttachStderr: true,
-    Tty: false,
-    WorkingDir: containerInfo.containerWorkDir,
-    Env: ["NO_COLOR=1"],
-  });
-
-  const stream: Duplex = await exec.start({
-    hijack: true,
-    stdin: true,
-    Tty: false,
-  });
-
-  const stdoutPass = new PassThrough();
-  const stderrPass = new PassThrough();
-  docker.modem.demuxStream(stream, stdoutPass, stderrPass);
-
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
-  stdoutPass.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-  stderrPass.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
-  const rawOut = await new Promise<string>((resolve, reject) => {
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn();
-    };
-
-    const timer = setTimeout(() => {
-      finish(() => {
-        try {
-          stream.destroy();
-        } catch {
-          // ignora
-        }
-        reject(new RouteError(504, "Tempo esgotado ao executar Prettier/ESLint no container."));
+  let rawOut: string;
+  if (process.env.IDE_RUNNING_IN_CONTAINER === "1") {
+    const runnerPath = path.join(
+      process.env.IDE_DEFAULT_LSP_DIR?.trim() || "/opt/starlight-lsp/default",
+      "tools",
+      "code-tools-runner.mjs"
+    );
+    rawOut = await new Promise<string>((resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
+      const child = spawn(process.execPath, [runnerPath], {
+        cwd: fs.existsSync(containerInfo.containerWorkDir)
+          ? containerInfo.containerWorkDir
+          : meta.workDir,
+        env: { ...process.env, NO_COLOR: "1" },
+        stdio: ["pipe", "pipe", "pipe"],
       });
-    }, TOOL_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        finish(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          reject(new RouteError(504, "Tempo esgotado ao executar Prettier/ESLint no container."));
+        });
+      }, TOOL_TIMEOUT_MS);
 
-    stream.on("end", () => {
-      finish(() => resolve(Buffer.concat(stdoutChunks).toString("utf8")));
+      child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+      child.on("close", () => {
+        finish(() => resolve(Buffer.concat(stdoutChunks).toString("utf8")));
+      });
+      child.on("error", (err) => {
+        finish(() => reject(new RouteError(500, `Erro ao executar Prettier/ESLint: ${err.message}`)));
+      });
+      child.stdin.write(payload, "utf8");
+      child.stdin.end();
     });
-    stream.on("error", (err) => {
-      finish(() => reject(new RouteError(500, `Erro no container da IDE: ${err.message}`)));
+  } else {
+    const container = docker.getContainer(containerInfo.containerName);
+    const exec = await container.exec({
+      Cmd: [
+        "/bin/sh",
+        "-c",
+        'NODE_BIN=$(command -v node 2>/dev/null || echo /opt/starlight-lsp/bin/node); exec "$NODE_BIN" /opt/starlight-lsp/default/tools/code-tools-runner.mjs',
+      ],
+      AttachStdin: true,
+      AttachStdout: true,
+      AttachStderr: true,
+      Tty: false,
+      WorkingDir: containerInfo.containerWorkDir,
+      Env: ["NO_COLOR=1"],
     });
 
-    try {
-      stream.write(payload, "utf8");
-      stream.end();
-    } catch (err: any) {
-      finish(() =>
-        reject(new RouteError(500, `Falha ao enviar código ao container: ${err?.message || err}`))
-      );
-    }
-  });
+    const stream: Duplex = await exec.start({
+      hijack: true,
+      stdin: true,
+      Tty: false,
+    });
+
+    const stdoutPass = new PassThrough();
+    const stderrPass = new PassThrough();
+    docker.modem.demuxStream(stream, stdoutPass, stderrPass);
+
+    stdoutPass.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    stderrPass.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+    rawOut = await new Promise<string>((resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
+
+      const timer = setTimeout(() => {
+        finish(() => {
+          try {
+            stream.destroy();
+          } catch {
+            // ignora
+          }
+          reject(new RouteError(504, "Tempo esgotado ao executar Prettier/ESLint no container."));
+        });
+      }, TOOL_TIMEOUT_MS);
+
+      stream.on("end", () => {
+        finish(() => resolve(Buffer.concat(stdoutChunks).toString("utf8")));
+      });
+      stream.on("error", (err) => {
+        finish(() => reject(new RouteError(500, `Erro no container da IDE: ${err.message}`)));
+      });
+
+      try {
+        stream.write(payload, "utf8");
+        stream.end();
+      } catch (err: any) {
+        finish(() =>
+          reject(new RouteError(500, `Falha ao enviar código ao container: ${err?.message || err}`))
+        );
+      }
+    });
+  }
 
   const trimmed = rawOut.trim();
   if (!trimmed) {

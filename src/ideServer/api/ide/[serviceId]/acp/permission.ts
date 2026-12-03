@@ -1,5 +1,5 @@
 import { route, z } from "@app/router";
-import { resolveIdeAcpPermission } from "../../../../../src/sys/ideAcp";
+import { resolveIdeAcpPermission } from "../../../../../sys/ideAcp";
 
 export const post = route(
   {

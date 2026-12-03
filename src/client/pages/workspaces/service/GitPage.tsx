@@ -34,6 +34,15 @@ function GitModuleView(props: GitModuleViewProps) {
         : "main"
   );
   const [commitMsg, setCommitMsg] = useState("");
+  const [tokenOnlyOnPush, setTokenOnlyOnPush] = useState<boolean>(
+    props.initialGit && typeof props.initialGit.tokenOnlyOnPush === "boolean"
+      ? props.initialGit.tokenOnlyOnPush
+      : props.initialService &&
+          props.initialService.git &&
+          typeof props.initialService.git.tokenOnlyOnPush === "boolean"
+        ? props.initialService.git.tokenOnlyOnPush
+        : true
+  );
   const [output, setOutput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(props.initialError);
@@ -59,11 +68,47 @@ function GitModuleView(props: GitModuleViewProps) {
           setGitStatus(res.data);
           if (res.data.remoteUrl) setRemoteUrl(res.data.remoteUrl);
           if (res.data.branch) setBranch(res.data.branch);
+          if (typeof res.data.tokenOnlyOnPush === "boolean") {
+            setTokenOnlyOnPush(res.data.tokenOnlyOnPush);
+          }
         }
       })
       .catch(function (err) {
         if (isAbortError(err)) return;
         setError(err && err.message ? err.message : "Erro ao atualizar status Git.");
+      })
+      .then(function () {
+        setBusy(false);
+      });
+  }
+
+  function toggleTokenPolicy() {
+    var nextOnlyOnPush = !tokenOnlyOnPush;
+    setBusy(true);
+    setError(null);
+    api
+      .post<ApiEnvelope<{ output: string; status: GitStatusInfo }>>(
+        apiBase + "/git",
+        {
+          action: "setTokenPolicy",
+          tokenOnlyOnPush: nextOnlyOnPush,
+        }
+      )
+      .then(function (res) {
+        setTokenOnlyOnPush(nextOnlyOnPush);
+        if (res && res.data) {
+          setOutput(res.data.output || "");
+          if (res.data.status) {
+            setGitStatus(res.data.status);
+            if (typeof res.data.status.tokenOnlyOnPush === "boolean") {
+              setTokenOnlyOnPush(res.data.status.tokenOnlyOnPush);
+            }
+          }
+        }
+      })
+      .catch(function (err) {
+        if (isAbortError(err)) return;
+        setError(err && err.message ? err.message : "Erro ao atualizar política de token Git.");
       })
       .then(function () {
         setBusy(false);
@@ -84,6 +129,13 @@ function GitModuleView(props: GitModuleViewProps) {
     setBusy(true);
     setError(null);
 
+    var sendTokenForAction =
+      action === "push"
+        ? true
+        : action === "clone" || action === "fetch" || action === "pull"
+          ? !tokenOnlyOnPush
+          : false;
+
     api
       .post<ApiEnvelope<{ output: string; status: GitStatusInfo }>>(
         apiBase + "/git",
@@ -92,12 +144,16 @@ function GitModuleView(props: GitModuleViewProps) {
           remoteUrl: remoteUrl.trim(),
           branch: branch.trim(),
           message: commitMsg.trim(),
+          sendToken: sendTokenForAction,
         }
       )
       .then(function (res) {
         if (res && res.data) {
           setOutput(res.data.output || "Comando git concluído.");
           setGitStatus(res.data.status);
+          if (res.data.status && typeof res.data.status.tokenOnlyOnPush === "boolean") {
+            setTokenOnlyOnPush(res.data.status.tokenOnlyOnPush);
+          }
           if (action === "commit") setCommitMsg("");
         }
       })
@@ -124,6 +180,15 @@ function GitModuleView(props: GitModuleViewProps) {
       {error ? (
         <div className="alert-error" role="alert">
           {error}
+        </div>
+      ) : null}
+
+      {gitStatus && gitStatus.remoteMismatch ? (
+        <div className="alert-error" role="alert">
+          A URL de <code>origin</code> em <code>.git/config</code> (
+          <code>{gitStatus.remoteUrl}</code>) difere da URL salva no painel (
+          <code>{gitStatus.savedRemoteUrl}</code>). Por segurança, o envio do token está
+          bloqueado até você confirmar e clicar em <strong>Salvar Remote</strong>.
         </div>
       ) : null}
 
@@ -185,6 +250,33 @@ function GitModuleView(props: GitModuleViewProps) {
               />
             </div>
           </div>
+        </div>
+
+        <div className="form-group">
+          <div className="ws-actions-inline">
+            <button
+              type="button"
+              className={
+                tokenOnlyOnPush ? "btn btn-primary btn-sm" : "btn btn-secondary btn-sm"
+              }
+              disabled={busy}
+              onClick={toggleTokenPolicy}
+            >
+              {tokenOnlyOnPush
+                ? "Token apenas ao editar (Push): ATIVADO"
+                : "Token apenas ao editar (Push): DESATIVADO (repo privado)"}
+            </button>
+          </div>
+          <p className="form-hint">
+            {tokenOnlyOnPush
+              ? "Clone, Fetch e Pull NÃO enviam o token global (recomendado para repositórios públicos). O token só é enviado ao editar o repositório (Push)"
+              : "O token global também será enviado em Clone, Fetch e Pull (necessário para repositórios privados)"}
+            {" — restrito exclusivamente ao host HTTPS "}
+            <code>
+              {(gitStatus && gitStatus.allowedTokenHost) || "github.com"}
+            </code>
+            {" (execução isolada em container sem privilégios)."}
+          </p>
         </div>
 
         {!gitStatus || !gitStatus.isRepo ? (

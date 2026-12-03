@@ -1,5 +1,5 @@
 import { route, z } from "@app/router";
-import { sendIdeAcpPrompt } from "../../../../../src/sys/ideAcp";
+import { sendIdeAcpPrompt } from "../../../../../sys/ideAcp";
 
 export const post = route(
   {

@@ -68,9 +68,53 @@ export interface UpdateWorkspaceInput {
 
 const WORKSPACE_ID_REGEX = /^[0-9a-f]{32}$/i;
 
+export function resolveDockerSocketPath(): string {
+  const envSocket = process.env.DOCKER_SOCKET?.trim();
+  if (envSocket) return envSocket;
+
+  const dockerHost = process.env.DOCKER_HOST?.trim();
+  if (dockerHost && dockerHost.startsWith("unix://")) {
+    const parsed = dockerHost.slice("unix://".length).trim();
+    if (parsed) return parsed;
+  }
+
+  const xdgDir = process.env.XDG_RUNTIME_DIR?.trim();
+  if (xdgDir) {
+    const rootlessSock = path.join(xdgDir, "docker.sock");
+    if (fs.existsSync(rootlessSock)) return rootlessSock;
+  }
+
+  if (typeof process.getuid === "function") {
+    const uidSock = `/run/user/${process.getuid()}/docker.sock`;
+    if (fs.existsSync(uidSock)) return uidSock;
+  }
+
+  return "/var/run/docker.sock";
+}
+
+export const DOCKER_SOCKET_PATH = resolveDockerSocketPath();
+
 export const docker = new Docker({
-  socketPath: process.env.DOCKER_SOCKET || "/var/run/docker.sock",
+  socketPath: DOCKER_SOCKET_PATH,
 });
+
+/**
+ * Conecta o container `traefik` à rede do workspace quando o Traefik roda em modo bridge
+ * (ex.: Docker Rootless com `-p 80:80 -p 443:443`). Ignora silenciosamente se o Traefik
+ * estiver em `--network host`, não existir ou já estiver conectado.
+ */
+export async function ensureTraefikConnectedToNetwork(networkName: string): Promise<void> {
+  if (!networkName) return;
+  try {
+    const info = await docker.getContainer("traefik").inspect();
+    if (info?.HostConfig?.NetworkMode === "host") return;
+    const nets = info?.NetworkSettings?.Networks || {};
+    if (Object.prototype.hasOwnProperty.call(nets, networkName)) return;
+    await docker.getNetwork(networkName).connect({ Container: "traefik" });
+  } catch {
+    // Traefik ausente, em network host ou já conectado
+  }
+}
 
 export function getWorkspacesBaseDir(): string {
   const configured = process.env.WORKSPACE_DIR?.trim();
@@ -135,6 +179,7 @@ async function createDockerNetwork(workspaceId: string, networkName: string): Pr
     if (!network || !network.id) {
       throw new Error("Docker não retornou o ID da rede criada.");
     }
+    await ensureTraefikConnectedToNetwork(networkName);
     return network.id;
   } catch (err: any) {
     const reason = err?.json?.message || err?.reason || err?.message || "erro desconhecido";
@@ -155,9 +200,11 @@ async function inspectDockerNetwork(
     const containers: { id: string; name: string; ipv4: string }[] = [];
 
     for (const [containerId, details] of Object.entries<any>(containersObj)) {
+      const cName = typeof details?.Name === "string" ? details.Name : containerId.slice(0, 12);
+      if (cName === "traefik") continue;
       containers.push({
         id: containerId.slice(0, 12),
-        name: typeof details?.Name === "string" ? details.Name : containerId.slice(0, 12),
+        name: cName,
         ipv4: typeof details?.IPv4Address === "string" ? details.IPv4Address : "",
       });
     }
@@ -169,6 +216,12 @@ async function inspectDockerNetwork(
 }
 
 async function removeDockerNetwork(networkNameOrId: string): Promise<void> {
+  // Desconecta o Traefik (se conectado em modo Rootless/bridge) antes de remover a rede
+  await docker
+    .getNetwork(networkNameOrId)
+    .disconnect({ Container: "traefik", Force: true })
+    .catch(() => {});
+
   try {
     await docker.getNetwork(networkNameOrId).remove();
   } catch (err: any) {
@@ -212,6 +265,10 @@ export function getWorkspaceRecordFast(rawId: string): WorkspaceRecord {
 }
 
 export function getWorkspaceLspDir(rawId: string): string {
+  const envLspDir = process.env.IDE_WORKSPACE_LSP_DIR?.trim();
+  if (envLspDir) {
+    return envLspDir;
+  }
   const record = getWorkspaceRecordFast(rawId);
   return path.join(record.path, "lsp");
 }
@@ -248,8 +305,12 @@ async function listWorkspaceServices(
     const services: WorkspaceServiceItem[] = [];
 
     for (const c of containers) {
-      // Containers auxiliares do terminal da IDE não devem aparecer como serviços do workspace
-      if (c.Labels?.["starlight.role"] === "ide-terminal") continue;
+      // Containers auxiliares (IDE, terminal, git-runner) e Traefik não são serviços do workspace
+      const role = c.Labels?.["starlight.role"];
+      if (role === "ide-terminal" || role === "ide-server" || role === "git-runner") continue;
+      const rawName = Array.isArray(c.Names) && c.Names[0] ? c.Names[0] : c.Id.slice(0, 12);
+      const cleanName = rawName.replace(/^\/+/, "");
+      if (cleanName === "traefik") continue;
 
       const networks = c.NetworkSettings?.Networks || {};
       const networkEntry = networks[networkName];
@@ -257,8 +318,6 @@ async function listWorkspaceServices(
 
       if (!networkEntry && !hasWorkspaceLabel) continue;
 
-      const rawName = Array.isArray(c.Names) && c.Names[0] ? c.Names[0] : c.Id.slice(0, 12);
-      const cleanName = rawName.replace(/^\/+/, "");
       const image = typeof c.Image === "string" ? c.Image : "";
       const dbEngine = detectDatabaseEngine(image);
       const labelCategory = c.Labels?.["starlight.category"];

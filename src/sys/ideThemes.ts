@@ -5,7 +5,8 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { ROOT_DIR } from "./config";
 
-const THEMES_STORE_PATH = path.join(ROOT_DIR, "db", "ide-themes.json");
+const THEMES_STORE_PATH =
+  process.env.IDE_THEMES_STORE_PATH?.trim() || path.join(ROOT_DIR, "db", "ide-themes.json");
 const MAX_VSIX_BYTES = 15 * 1024 * 1024; // 15MB
 const SAFE_EXT_SEGMENT = /^[a-zA-Z0-9._-]{1,100}$/;
 

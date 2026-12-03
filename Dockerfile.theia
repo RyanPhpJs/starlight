@@ -1,0 +1,23 @@
+# Starlight Theia IDE - Container isolado por serviço com Eclipse Theia
+# e terminal modificado conectado diretamente à cópia do container do serviço.
+FROM ghcr.io/eclipse-theia/theia-ide/theia-ide:latest
+
+USER root
+
+ENV IDE_PORT=3100 \
+    IDE_RUNNING_IN_CONTAINER=1 \
+    SHELL=/usr/local/bin/starlight-theia-shell \
+    THEIA_SHELL=/usr/local/bin/starlight-theia-shell \
+    THEIA_CONFIG_DIR=/home/theia/.theia-ide \
+    THEIA_WEBVIEW_EXTERNAL_ENDPOINT={{hostname}}
+
+COPY src/theiaServer/starlight-theia-shell.mjs /usr/local/bin/starlight-theia-shell
+COPY src/theiaServer/gateway.mjs /opt/starlight-theia/gateway.mjs
+
+RUN chmod 0755 /usr/local/bin/starlight-theia-shell && \
+    chmod 0644 /opt/starlight-theia/gateway.mjs && \
+    mkdir -p /home/theia/.theia-ide /home/container
+
+EXPOSE 3100
+
+ENTRYPOINT ["node", "/opt/starlight-theia/gateway.mjs"]

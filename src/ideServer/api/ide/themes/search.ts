@@ -1,5 +1,5 @@
 import { route, z } from "@app/router";
-import { searchOpenVsxThemes } from "../../../../src/sys/ideThemes";
+import { searchOpenVsxThemes } from "../../../../sys/ideThemes";
 
 export const get = route(
   {

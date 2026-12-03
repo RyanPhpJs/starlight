@@ -131,15 +131,22 @@ export function preloadMonacoAmd(): Promise<any> {
 
   monacoLoaderPromise = new Promise(function (resolve, reject) {
     var origin = window.location.origin;
+    var vendorBase =
+      (typeof (window as any).__IDE_VENDOR_BASE__ === "string" &&
+        (window as any).__IDE_VENDOR_BASE__) ||
+      "/vendor";
+    var monacoBase = vendorBase + "/monaco";
     window.MonacoEnvironment = {
       getWorkerUrl: function () {
         var script =
           "self.MonacoEnvironment = { baseUrl: '" +
           origin +
-          "/vendor/monaco/' };" +
+          monacoBase +
+          "/' };" +
           "importScripts('" +
           origin +
-          "/vendor/monaco/vs/base/worker/workerMain.js');";
+          monacoBase +
+          "/vs/base/worker/workerMain.js');";
         return "data:text/javascript;charset=utf-8," + encodeURIComponent(script);
       },
     };
@@ -152,7 +159,7 @@ export function preloadMonacoAmd(): Promise<any> {
       }
       amdRequire.config({
         paths: {
-          vs: origin + "/vendor/monaco/vs",
+          vs: origin + monacoBase + "/vs",
         },
       });
       amdRequire(
@@ -177,7 +184,7 @@ export function preloadMonacoAmd(): Promise<any> {
       } else {
         existingScript.addEventListener("load", bootEditor);
         existingScript.addEventListener("error", function () {
-          reject(new Error("Falha ao baixar /vendor/monaco/vs/loader.js"));
+          reject(new Error("Falha ao baixar " + monacoBase + "/vs/loader.js"));
         });
       }
       return;
@@ -185,12 +192,12 @@ export function preloadMonacoAmd(): Promise<any> {
 
     var scriptEl = document.createElement("script");
     scriptEl.id = "starlight-monaco-loader";
-    scriptEl.src = "/vendor/monaco/vs/loader.js";
+    scriptEl.src = monacoBase + "/vs/loader.js";
     scriptEl.async = true;
     scriptEl.onload = bootEditor;
     scriptEl.onerror = function () {
       monacoLoaderPromise = null;
-      reject(new Error("Falha ao carregar /vendor/monaco/vs/loader.js"));
+      reject(new Error("Falha ao carregar " + monacoBase + "/vs/loader.js"));
     };
     document.head.appendChild(scriptEl);
   });

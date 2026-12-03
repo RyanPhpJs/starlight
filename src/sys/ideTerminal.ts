@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import type http from "node:http";
 import type { IncomingMessage } from "node:http";
 import type https from "node:https";
 import path from "node:path";
@@ -22,11 +23,23 @@ import {
   terminateLspProcessesForService,
 } from "./lspManager";
 import { registerShutdownHook } from "./processManager";
-import { docker } from "./workspaces";
+import { docker, DOCKER_SOCKET_PATH } from "./workspaces";
+import { validateWebSocketOrigin } from "./wsOrigin";
 
 export const DEFAULT_IDE_IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutos
 
-let currentIdleTimeoutMs = DEFAULT_IDE_IDLE_TIMEOUT_MS;
+let currentIdleTimeoutMs = (() => {
+  const envMs = Number(process.env.IDE_IDLE_TIMEOUT_MS || "0");
+  return Number.isFinite(envMs) && envMs >= 500 ? envMs : DEFAULT_IDE_IDLE_TIMEOUT_MS;
+})();
+
+let ideIdleSelfShutdownHook: ((serviceId: string) => void | Promise<void>) | null = null;
+
+export function setIdeIdleSelfShutdownHook(
+  hook: ((serviceId: string) => void | Promise<void>) | null
+): void {
+  ideIdleSelfShutdownHook = hook;
+}
 
 export function getIdeIdleTimeoutMs(): number {
   return currentIdleTimeoutMs;
@@ -47,7 +60,8 @@ export function getIdeLspReadOnlyBinds(workspaceLspDir: string): string[] {
   const binds: string[] = [];
 
   // LSPs instalados por padrão: data/lsp -> /opt/starlight-lsp/default:ro
-  const defaultLspDir = path.join(ROOT_DIR, "data", "lsp");
+  const defaultLspDir =
+    process.env.IDE_HOST_DEFAULT_LSP_DIR?.trim() || path.join(ROOT_DIR, "data", "lsp");
   if (fs.existsSync(defaultLspDir)) {
     binds.push(`${defaultLspDir}:/opt/starlight-lsp/default:ro`);
   }
@@ -57,9 +71,12 @@ export function getIdeLspReadOnlyBinds(workspaceLspDir: string): string[] {
     binds.push(`${workspaceLspDir}:/opt/starlight-lsp/workspace:ro`);
   }
 
-  // Fallback read-only do binário node para imagens que não possuem node instalado
-  if (process.execPath && fs.existsSync(process.execPath)) {
-    binds.push(`${process.execPath}:/opt/starlight-lsp/bin/node:ro`);
+  // Fallback read-only do binário node (apenas se estivermos no host ou se IDE_HOST_NODE_PATH for informado)
+  const hostNodePath =
+    process.env.IDE_HOST_NODE_PATH?.trim() ||
+    (process.env.IDE_RUNNING_IN_CONTAINER === "1" ? "" : process.execPath);
+  if (hostNodePath && fs.existsSync(hostNodePath)) {
+    binds.push(`${hostNodePath}:/opt/starlight-lsp/bin/node:ro`);
   }
 
   return binds;
@@ -153,7 +170,7 @@ function ensureIdeWatchdog(): ChildProcess | null {
   }
   if (!fs.existsSync(WATCHDOG_SCRIPT_PATH)) return null;
 
-  const dockerSocket = process.env.DOCKER_SOCKET || "/var/run/docker.sock";
+  const dockerSocket = DOCKER_SOCKET_PATH;
   const child = spawn(
     process.execPath,
     [WATCHDOG_SCRIPT_PATH, String(process.pid), dockerSocket],
@@ -368,6 +385,15 @@ async function handleIdeSessionIdleExpired(serviceId: string): Promise<void> {
 
   // 3. Desliga o container do terminal da IDE via dockerode
   await stopIdeShellContainer(serviceId);
+
+  // 4. Quando rodando dentro do container dedicado starlight-ide, encerra o próprio servidor IDE
+  if (ideIdleSelfShutdownHook) {
+    try {
+      await ideIdleSelfShutdownHook(serviceId);
+    } catch {
+      // ignora
+    }
+  }
 }
 
 function scheduleIdleTimer(session: IdeSessionState): void {
@@ -497,13 +523,21 @@ export async function ensureIdeShellContainer(
   const task = (async (): Promise<IdeShellContainerInfo> => {
     const spec = getAppServiceContainerSpecByServiceId(serviceId);
     const containerName = ideShellContainerName(spec.workspaceId, spec.id);
+    const hostWorkDir = process.env.IDE_HOST_WORK_DIR?.trim() || spec.workDir;
     const workspaceLspDir = path.join(spec.workspacePath, "lsp");
 
     await fsp.mkdir(spec.workDir, { recursive: true });
-    await fsp.mkdir(workspaceLspDir, { recursive: true });
+    if (process.env.IDE_RUNNING_IN_CONTAINER !== "1") {
+      await fsp.mkdir(workspaceLspDir, { recursive: true });
+    }
 
-    const lspBinds = getIdeLspReadOnlyBinds(workspaceLspDir);
-    const expectedHash = computeIdeConfigHash(spec, lspBinds);
+    // Quando rodando dentro de starlight-ide, LSP/Formatação/ACP rodam no container IDE;
+    // o container do terminal é apenas uma cópia limpa do container do serviço com o workDir montado.
+    const lspBinds =
+      process.env.IDE_RUNNING_IN_CONTAINER === "1"
+        ? []
+        : getIdeLspReadOnlyBinds(workspaceLspDir);
+    const expectedHash = computeIdeConfigHash({ ...spec, workDir: hostWorkDir }, lspBinds);
 
     const existing = await inspectContainerOptional(containerName);
     if (existing) {
@@ -564,7 +598,7 @@ export async function ensureIdeShellContainer(
       StdinOnce: false,
       Tty: true,
       HostConfig: {
-        Binds: [`${spec.workDir}:${spec.containerWorkDir}`, ...lspBinds],
+        Binds: [`${hostWorkDir}:${spec.containerWorkDir}`, ...lspBinds],
         RestartPolicy: { Name: "no" },
       },
     };
@@ -933,7 +967,7 @@ async function bridgeTerminalWebSocket(
 }
 
 export function attachIdeTerminalWebSocketServer(
-  server: https.Server,
+  server: http.Server | https.Server,
   sessionMiddleware: RequestHandler
 ): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
@@ -976,6 +1010,14 @@ export function attachIdeTerminalWebSocketServer(
       const sess = (req as any).session;
       if (!sess || sess.authenticated !== true || !sess.user) {
         rejectUpgrade(socket, "401 Unauthorized");
+        return;
+      }
+
+      const originCheck = validateWebSocketOrigin(req, {
+        trustForwardedHost: process.env.IDE_RUNNING_IN_CONTAINER === "1",
+      });
+      if (!originCheck.ok) {
+        rejectUpgrade(socket, "403 Forbidden");
         return;
       }
 

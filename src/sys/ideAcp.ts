@@ -19,9 +19,11 @@ import {
   type WriteTextFileRequest,
 } from "@agentclientprotocol/sdk";
 import { RouteError } from "@app/router";
+import { spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import type http from "node:http";
 import type { IncomingMessage } from "node:http";
 import type https from "node:https";
 import path from "node:path";
@@ -48,6 +50,7 @@ import {
 } from "./ideTerminal";
 import { registerShutdownHook } from "./processManager";
 import { docker, getWorkspaceLspDir } from "./workspaces";
+import { validateWebSocketOrigin } from "./wsOrigin";
 
 // ===========================================================
 // Tipos e Presets de Agentes ACP
@@ -525,7 +528,8 @@ async function createContainerTerminalForAcp(
   params: CreateTerminalRequest
 ): Promise<AcpManagedTerminal> {
   const termId = `term_${crypto.randomBytes(6).toString("hex")}`;
-  const containerInfo = await ensureIdeShellContainer(meta.id);
+  const inIdeContainer = process.env.IDE_RUNNING_IN_CONTAINER === "1";
+  const containerInfo = inIdeContainer ? null : await ensureIdeShellContainer(meta.id);
   const relCwd = params.cwd ? containerPathToRelative(meta, params.cwd) : "";
   const resolvedCwd = resolveSafeServicePath(meta, relCwd);
 
@@ -545,7 +549,92 @@ async function createContainerTerminalForAcp(
     }
   }
 
-  const container = docker.getContainer(containerInfo.containerName);
+  const byteLimit = Math.min(
+    MAX_TERMINAL_BUFFER_BYTES,
+    Math.max(4096, Number(params.outputByteLimit) || MAX_TERMINAL_BUFFER_BYTES)
+  );
+
+  let resolveExit!: (v: { exitCode: number | null; signal: string | null }) => void;
+  const exitPromise = new Promise<{ exitCode: number | null; signal: string | null }>((r) => {
+    resolveExit = r;
+  });
+
+  if (process.env.IDE_RUNNING_IN_CONTAINER === "1") {
+    const cwdDir = fs.existsSync(resolvedCwd.fullPath) ? resolvedCwd.fullPath : meta.workDir;
+    const childEnv: Record<string, string> = {
+      ...(process.env as Record<string, string>),
+      NO_COLOR: "1",
+      TERM: "dumb",
+    };
+    if (Array.isArray(params.env)) {
+      for (const ev of params.env) {
+        if (ev && typeof ev.name === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(ev.name)) {
+          childEnv[ev.name] = String(ev.value ?? "");
+        }
+      }
+    }
+
+    const child = spawn("/bin/sh", ["-c", fullCmd], {
+      cwd: cwdDir,
+      env: childEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const killProxyStream = new PassThrough();
+    const origDestroy = killProxyStream.destroy.bind(killProxyStream);
+    killProxyStream.destroy = ((err?: Error) => {
+      try {
+        if (child.exitCode === null) child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      return origDestroy(err);
+    }) as any;
+
+    const managed: AcpManagedTerminal = {
+      id: termId,
+      command: fullCmd,
+      output: "",
+      truncated: false,
+      outputByteLimit: byteLimit,
+      exited: false,
+      exitCode: null,
+      signal: null,
+      stream: killProxyStream,
+      exitPromise,
+    };
+
+    const appendOut = (chunk: Buffer) => {
+      const str = chunk.toString("utf8");
+      const combined = managed.output + str;
+      if (Buffer.byteLength(combined, "utf8") > managed.outputByteLimit) {
+        managed.output = combined.slice(-managed.outputByteLimit);
+        managed.truncated = true;
+      } else {
+        managed.output = combined;
+      }
+    };
+    child.stdout.on("data", appendOut);
+    child.stderr.on("data", appendOut);
+    child.on("close", (code, sig) => {
+      if (managed.exited) return;
+      managed.exited = true;
+      managed.exitCode = typeof code === "number" ? code : 0;
+      managed.signal = sig || null;
+      resolveExit({ exitCode: managed.exitCode, signal: managed.signal });
+    });
+    child.on("error", () => {
+      if (managed.exited) return;
+      managed.exited = true;
+      managed.exitCode = 1;
+      resolveExit({ exitCode: 1, signal: null });
+    });
+
+    rt.terminals.set(termId, managed);
+    return managed;
+  }
+
+  const container = docker.getContainer(containerInfo!.containerName);
   const exec = await container.exec({
     Cmd: ["/bin/sh", "-c", fullCmd],
     AttachStdin: false,
@@ -560,16 +649,6 @@ async function createContainerTerminalForAcp(
   const stdoutPass = new PassThrough();
   const stderrPass = new PassThrough();
   docker.modem.demuxStream(stream, stdoutPass, stderrPass);
-
-  const byteLimit = Math.min(
-    MAX_TERMINAL_BUFFER_BYTES,
-    Math.max(4096, Number(params.outputByteLimit) || MAX_TERMINAL_BUFFER_BYTES)
-  );
-
-  let resolveExit!: (v: { exitCode: number | null; signal: string | null }) => void;
-  const exitPromise = new Promise<{ exitCode: number | null; signal: string | null }>((r) => {
-    resolveExit = r;
-  });
 
   const managed: AcpManagedTerminal = {
     id: termId,
@@ -640,7 +719,16 @@ async function ensureActiveAcpRuntime(serviceId: string): Promise<ActiveAcpRunti
   }
 
   touchIdeSessionActivity(meta.id);
-  const containerInfo = await ensureIdeShellContainer(meta.id);
+  const inIdeContainer = process.env.IDE_RUNNING_IN_CONTAINER === "1";
+  const containerInfo = inIdeContainer
+    ? {
+        containerName: "",
+        containerId: "",
+        image: "",
+        containerWorkDir: meta.containerWorkDir,
+        running: true,
+      }
+    : await ensureIdeShellContainer(meta.id);
 
   const rt: ActiveAcpRuntime = {
     serviceId: meta.id,
@@ -721,30 +809,73 @@ async function ensureActiveAcpRuntime(serviceId: string): Promise<ActiveAcpRunti
   const wrappedCmd = `export PATH="$PATH:/opt/starlight-lsp/bin"; exec ${config.command}`;
 
   let execStream: Duplex;
-  try {
-    const container = docker.getContainer(containerInfo.containerName);
-    const exec = await container.exec({
-      Cmd: ["/bin/sh", "-c", wrappedCmd],
-      AttachStdin: true,
-      AttachStdout: true,
-      AttachStderr: true,
-      Tty: false,
-      WorkingDir: containerInfo.containerWorkDir,
-      Env: containerEnv,
-    });
-    execStream = await exec.start({ hijack: true, stdin: true, Tty: false });
-  } catch (err: any) {
-    rt.state = "error";
-    rt.error = err?.message || "Falha ao iniciar processo ACP no container.";
-    rt.dispose(rt.error || undefined);
-    throw new RouteError(500, rt.error || "Falha ao iniciar agente ACP.");
+  const stdoutPass = new PassThrough();
+  const stderrPass = new PassThrough();
+  let localAcpChild: ChildProcess | null = null;
+
+  if (process.env.IDE_RUNNING_IN_CONTAINER === "1") {
+    try {
+      const childEnv: Record<string, string> = {
+        ...(process.env as Record<string, string>),
+        NO_COLOR: "1",
+        TERM: "dumb",
+        STARLIGHT_WORKDIR: containerInfo.containerWorkDir,
+      };
+      for (const [k, v] of Object.entries(config.envVars || {})) {
+        childEnv[k] = v;
+      }
+      const child = spawn("/bin/sh", ["-c", wrappedCmd], {
+        cwd: fs.existsSync(containerInfo.containerWorkDir)
+          ? containerInfo.containerWorkDir
+          : meta.workDir,
+        env: childEnv,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      localAcpChild = child;
+      child.stdout.pipe(stdoutPass);
+      child.stderr.pipe(stderrPass);
+      const stdinProxy = child.stdin as unknown as Duplex;
+      const origDispose = rt.dispose;
+      rt.dispose = (reason?: string) => {
+        try {
+          if (localAcpChild && localAcpChild.exitCode === null) {
+            localAcpChild.kill("SIGTERM");
+          }
+        } catch {
+          // ignore
+        }
+        origDispose(reason);
+      };
+      execStream = stdinProxy;
+    } catch (err: any) {
+      rt.state = "error";
+      rt.error = err?.message || "Falha ao iniciar processo ACP no container.";
+      rt.dispose(rt.error || undefined);
+      throw new RouteError(500, rt.error || "Falha ao iniciar agente ACP.");
+    }
+  } else {
+    try {
+      const container = docker.getContainer(containerInfo!.containerName);
+      const exec = await container.exec({
+        Cmd: ["/bin/sh", "-c", wrappedCmd],
+        AttachStdin: true,
+        AttachStdout: true,
+        AttachStderr: true,
+        Tty: false,
+        WorkingDir: containerInfo.containerWorkDir,
+        Env: containerEnv,
+      });
+      execStream = await exec.start({ hijack: true, stdin: true, Tty: false });
+      docker.modem.demuxStream(execStream, stdoutPass, stderrPass);
+    } catch (err: any) {
+      rt.state = "error";
+      rt.error = err?.message || "Falha ao iniciar processo ACP no container.";
+      rt.dispose(rt.error || undefined);
+      throw new RouteError(500, rt.error || "Falha ao iniciar agente ACP.");
+    }
   }
 
   rt.execStream = execStream;
-
-  const stdoutPass = new PassThrough();
-  const stderrPass = new PassThrough();
-  docker.modem.demuxStream(execStream, stdoutPass, stderrPass);
 
   stderrPass.on("data", (chunk: Buffer) => {
     const text = chunk.toString("utf8");
@@ -1420,7 +1551,7 @@ function rejectUpgrade(socket: Duplex, statusLine: string): void {
 }
 
 export function attachIdeAcpWebSocketServer(
-  server: https.Server,
+  server: http.Server | https.Server,
   sessionMiddleware: RequestHandler
 ): void {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
@@ -1456,6 +1587,14 @@ export function attachIdeAcpWebSocketServer(
       const sess = (req as any).session;
       if (!sess || sess.authenticated !== true || !sess.user) {
         rejectUpgrade(socket, "401 Unauthorized");
+        return;
+      }
+
+      const originCheck = validateWebSocketOrigin(req, {
+        trustForwardedHost: process.env.IDE_RUNNING_IN_CONTAINER === "1",
+      });
+      if (!originCheck.ok) {
+        rejectUpgrade(socket, "403 Forbidden");
         return;
       }
 

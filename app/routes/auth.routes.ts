@@ -1,4 +1,4 @@
-import { Router, type Request, type Response } from "express";
+import express, { Router, type Request, type Response } from "express";
 import {
   applyLoginFakeTimer,
   consumeLoginRateLimit,
@@ -55,6 +55,8 @@ function validateSetupInput(input: {
 
 export function createAuthRouter(): Router {
   const router = Router();
+  const parseAuthJson = express.json({ limit: "64kb" });
+  const parseAuthForm = express.urlencoded({ extended: false, limit: "64kb" });
 
   // =============================
   // PRIMEIRA EXECUÇÃO / INSTALAÇÃO (/setup)
@@ -90,7 +92,7 @@ export function createAuthRouter(): Router {
     res.type("html").send(html);
   });
 
-  router.post("/setup", async (req: Request, res: Response) => {
+  router.post("/setup", parseAuthForm, parseAuthJson, async (req: Request, res: Response) => {
     if (!isPanelSetupRequired()) {
       res.redirect("/login");
       return;
@@ -127,7 +129,7 @@ export function createAuthRouter(): Router {
     });
   });
 
-  router.post("/api/auth/setup", async (req: Request, res: Response) => {
+  router.post("/api/auth/setup", parseAuthJson, parseAuthForm, async (req: Request, res: Response) => {
     if (!isPanelSetupRequired()) {
       res.status(403).json({
         ok: false,
@@ -227,7 +229,7 @@ export function createAuthRouter(): Router {
     res.type("html").send(html);
   });
 
-  router.post("/login", async (req: Request, res: Response) => {
+  router.post("/login", parseAuthForm, parseAuthJson, async (req: Request, res: Response) => {
     if (isPanelSetupRequired()) {
       res.redirect("/setup");
       return;
@@ -283,7 +285,7 @@ export function createAuthRouter(): Router {
     });
   });
 
-  router.post("/api/auth/login", async (req: Request, res: Response) => {
+  router.post("/api/auth/login", parseAuthJson, parseAuthForm, async (req: Request, res: Response) => {
     if (isPanelSetupRequired()) {
       res.status(403).json({
         ok: false,

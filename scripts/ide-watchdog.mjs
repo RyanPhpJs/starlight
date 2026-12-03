@@ -38,21 +38,29 @@ function dockerRequest(method, reqPath) {
 }
 
 async function listRunningIdeContainers() {
-  const filters = encodeURIComponent(
-    JSON.stringify({
-      label: ["starlight.role=ide-terminal"],
-      status: ["running"],
-    })
-  );
-  const res = await dockerRequest("GET", `/containers/json?filters=${filters}`);
-  if (res.statusCode !== 200 || !res.body) return [];
-  try {
-    const list = JSON.parse(res.body);
-    if (!Array.isArray(list)) return [];
-    return list.map((c) => c.Id).filter(Boolean);
-  } catch {
-    return [];
+  const roles = ["starlight.role=ide-terminal", "starlight.role=ide-server"];
+  const ids = new Set();
+  for (const roleLabel of roles) {
+    const filters = encodeURIComponent(
+      JSON.stringify({
+        label: [roleLabel],
+        status: ["running"],
+      })
+    );
+    const res = await dockerRequest("GET", `/containers/json?filters=${filters}`);
+    if (res.statusCode !== 200 || !res.body) continue;
+    try {
+      const list = JSON.parse(res.body);
+      if (Array.isArray(list)) {
+        for (const c of list) {
+          if (c && c.Id) ids.add(c.Id);
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
+  return Array.from(ids);
 }
 
 async function stopContainer(nameOrId) {

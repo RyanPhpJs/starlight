@@ -167,18 +167,159 @@ function normalizeRelativeInput(rawPath: string | undefined, displayRoot: string
   return normalized;
 }
 
+const MAX_SYMLINK_HOPS = 40;
+
+function isPathInsideRoot(candidate: string, root: string): boolean {
+  if (candidate === root) return true;
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return candidate.startsWith(prefix);
+}
+
+function assertRealPathAllowed(candidate: string, realRoot: string): void {
+  if (!isPathInsideRoot(candidate, realRoot)) {
+    throw new RouteError(403, "Acesso fora do workdir do serviço não é permitido.");
+  }
+  const rel = path.relative(realRoot, candidate);
+  if (rel && rel !== ".") {
+    const firstSeg = rel.split(path.sep)[0];
+    if (HIDDEN_INTERNAL_ROOT_ENTRIES.has(firstSeg)) {
+      throw new RouteError(403, "Pasta interna protegida do sistema.");
+    }
+  }
+}
+
+function lstatOptionalSync(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p);
+  } catch (err: any) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function resolveRealTargetWithinRootSync(
+  linkPath: string,
+  realRoot: string,
+  depth: number = 0
+): string {
+  if (depth > MAX_SYMLINK_HOPS) {
+    throw new RouteError(400, "Loop de link simbólico detectado.");
+  }
+
+  try {
+    const real = fs.realpathSync(linkPath);
+    assertRealPathAllowed(real, realRoot);
+    return real;
+  } catch (err: any) {
+    if (err instanceof RouteError) throw err;
+    if (err && err.code === "ELOOP") {
+      throw new RouteError(400, "Loop de link simbólico detectado.");
+    }
+    if (!err || (err.code !== "ENOENT" && err.code !== "ENOTDIR")) {
+      throw err;
+    }
+  }
+
+  // Symlink quebrado (dangling): lê o destino e valida toda a cadeia dentro de realRoot
+  const rawTarget = fs.readlinkSync(linkPath);
+  const resolvedTarget = path.resolve(path.dirname(linkPath), rawTarget);
+  assertRealPathAllowed(resolvedTarget, realRoot);
+
+  const relToRoot = path.relative(realRoot, resolvedTarget);
+  const targetSegments = relToRoot
+    ? relToRoot.split(path.sep).filter((s) => s.length > 0 && s !== ".")
+    : [];
+
+  let cursor = realRoot;
+  for (let i = 0; i < targetSegments.length; i++) {
+    const next = path.join(cursor, targetSegments[i]);
+    const st = lstatOptionalSync(next);
+    if (!st) {
+      const remaining = path.join(cursor, ...targetSegments.slice(i));
+      assertRealPathAllowed(remaining, realRoot);
+      return remaining;
+    }
+    if (st.isSymbolicLink()) {
+      cursor = resolveRealTargetWithinRootSync(next, realRoot, depth + 1);
+    } else {
+      assertRealPathAllowed(next, realRoot);
+      cursor = next;
+    }
+  }
+
+  assertRealPathAllowed(cursor, realRoot);
+  return cursor;
+}
+
+export interface ResolveSafeServicePathOptions {
+  /**
+   * Permite que APENAS o segmento final seja um symlink externo/quebrado
+   * (usado exclusivamente por delete para remover o próprio link via unlink
+   * sem seguir o destino; symlinks intermediários continuam bloqueados).
+   */
+  allowExternalFinalSymlink?: boolean;
+}
+
+function assertServicePathWithinRealRootSync(
+  rootDir: string,
+  relativePath: string,
+  options?: ResolveSafeServicePathOptions
+): void {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(rootDir);
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+
+  if (!relativePath) return;
+
+  const segments = relativePath.split("/").filter(Boolean);
+  let current = realRoot;
+
+  for (let i = 0; i < segments.length; i++) {
+    const isLast = i === segments.length - 1;
+    const nextPath = path.join(current, segments[i]);
+    const st = lstatOptionalSync(nextPath);
+
+    if (!st) {
+      const remaining = path.join(current, ...segments.slice(i));
+      assertRealPathAllowed(remaining, realRoot);
+      return;
+    }
+
+    if (st.isSymbolicLink()) {
+      if (isLast && options?.allowExternalFinalSymlink) {
+        return;
+      }
+      current = resolveRealTargetWithinRootSync(nextPath, realRoot, 0);
+    } else {
+      assertRealPathAllowed(nextPath, realRoot);
+      current = nextPath;
+    }
+  }
+}
+
 export function resolveSafeServicePath(
   service: Pick<AppServiceFastMeta, "workDir" | "containerWorkDir">,
-  rawPath?: string
+  rawPath?: string,
+  options?: ResolveSafeServicePathOptions
 ): { fullPath: string; relativePath: string; displayPath: string; displayRoot: string } {
   const displayRoot = service.containerWorkDir || DEFAULT_CONTAINER_WORKDIR;
   const rootDir = path.resolve(service.workDir);
   const relativePath = normalizeRelativeInput(rawPath, displayRoot);
   const fullPath = relativePath ? path.resolve(rootDir, relativePath) : rootDir;
 
-  if (fullPath !== rootDir && !fullPath.startsWith(rootDir + path.sep)) {
+  if (!isPathInsideRoot(fullPath, rootDir)) {
     throw new RouteError(403, "Acesso fora do workdir do serviço não é permitido.");
   }
+
+  assertServicePathWithinRealRootSync(rootDir, relativePath, options);
 
   const displayPath = relativePath
     ? path.posix.join(displayRoot, relativePath)
@@ -603,6 +744,67 @@ export async function writeServiceTextFile(
   };
 }
 
+export const SAFE_RAW_FILE_CSP =
+  "default-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; sandbox";
+
+const SAFE_PREVIEW_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  ".avif": "image/avif",
+  ".svg": "image/svg+xml",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".webm": "video/webm",
+  ".ogg": "video/ogg",
+  ".ogv": "video/ogg",
+  ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+};
+
+function buildSafeAttachmentHeader(fileName: string): string {
+  const cleanName = (fileName || "download").replace(/[\r\n\0/\\]/g, "_");
+  const asciiFallback = cleanName.replace(/[^\x20-\x7E]/g, "_").replace(/["\\;]/g, "_") || "download";
+  const rfc5987 = encodeURIComponent(cleanName).replace(
+    /['()*]/g,
+    (ch) => "%" + ch.charCodeAt(0).toString(16).toUpperCase()
+  );
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${rfc5987}`;
+}
+
+/**
+ * Aplica cabeçalhos anti-XSS estritos para entrega de arquivos de containers
+ * em `/files/raw` e `/files/download`:
+ * - CSP restritiva com `sandbox` e `script-src 'none'`
+ * - `Content-Disposition: attachment` (evita renderização ativa ao abrir o link diretamente)
+ * - `X-Content-Type-Options: nosniff`
+ * - `Content-Type` restrito a mídia segura (para preview em <img>/<video>) ou `application/octet-stream`
+ *   (impedindo entrega de HTML/XML/JS como documento ativo).
+ */
+export function applySafeRawFileHeaders(
+  res: { setHeader(name: string, value: string): unknown },
+  fileName: string,
+  options?: { forceOctetStream?: boolean }
+): void {
+  const ext = path.extname(fileName || "").toLowerCase();
+  const safeContentType =
+    options?.forceOctetStream
+      ? "application/octet-stream"
+      : SAFE_PREVIEW_MIME_BY_EXT[ext] || "application/octet-stream";
+
+  res.setHeader("Content-Type", safeContentType);
+  res.setHeader("Content-Disposition", buildSafeAttachmentHeader(fileName));
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Content-Security-Policy", SAFE_RAW_FILE_CSP);
+  res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+  res.setHeader("Cache-Control", "no-store");
+}
+
 export async function resolveRawServiceFile(
   workspaceId: string,
   serviceId: string,
@@ -702,7 +904,7 @@ export async function runServiceFileAction(
       ? path.posix.join(parent.relativePath, fileName)
       : fileName;
     const target = resolveSafeServicePath(service, targetRel);
-    if (fs.existsSync(target.fullPath)) {
+    if (lstatOptionalSync(target.fullPath)) {
       throw new RouteError(409, `Já existe um arquivo ou pasta chamado "${fileName}".`);
     }
     await fsp.writeFile(target.fullPath, "", "utf8");
@@ -716,13 +918,13 @@ export async function runServiceFileAction(
   if (input.action === "rename") {
     const newName = validateSafeBaseName(input.name || "");
     const source = resolveSafeServicePath(service, input.path);
-    if (!source.relativePath || !fs.existsSync(source.fullPath)) {
+    if (!source.relativePath || !lstatOptionalSync(source.fullPath)) {
       throw new RouteError(404, "Item de origem não encontrado.");
     }
     const parentRel = path.posix.dirname(source.relativePath);
     const targetRel = parentRel === "." ? newName : path.posix.join(parentRel, newName);
     const target = resolveSafeServicePath(service, targetRel);
-    if (fs.existsSync(target.fullPath)) {
+    if (lstatOptionalSync(target.fullPath)) {
       throw new RouteError(409, `Já existe um item chamado "${newName}".`);
     }
     await fsp.rename(source.fullPath, target.fullPath);
@@ -746,11 +948,18 @@ export async function runServiceFileAction(
     }
 
     for (const rawTarget of targets) {
-      const resolved = resolveSafeServicePath(service, rawTarget);
+      const resolved = resolveSafeServicePath(service, rawTarget, {
+        allowExternalFinalSymlink: true,
+      });
       if (!resolved.relativePath) {
         throw new RouteError(403, "Não é permitido remover a pasta raiz do workdir.");
       }
-      await fsp.rm(resolved.fullPath, { recursive: true, force: true });
+      const targetStat = lstatOptionalSync(resolved.fullPath);
+      if (targetStat?.isSymbolicLink()) {
+        await fsp.unlink(resolved.fullPath);
+      } else {
+        await fsp.rm(resolved.fullPath, { recursive: true, force: true });
+      }
     }
 
     return {
@@ -794,7 +1003,12 @@ export async function runServiceFileAction(
       if (destPath === src.fullPath) continue;
 
       if (input.action === "copy") {
-        await fsp.cp(src.fullPath, destPath, { recursive: true, force: false });
+        await fsp.cp(src.fullPath, destPath, {
+          recursive: true,
+          force: false,
+          dereference: false,
+          verbatimSymlinks: true,
+        });
       } else {
         if (fs.existsSync(destPath)) {
           const safeMoveDest = await pickNonCollidingPath(destDir.fullPath, baseName);

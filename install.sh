@@ -2,24 +2,34 @@
 set -euo pipefail
 
 # ==============================================================================
-# Starlight VPS Panel — Script de Instalação Automatizada
-# - Instala Docker e Traefik (v3 com plugin local Cloudflare IP AllowList)
-# - Baixa o painel via repositório Git em /opt/starlight
-# - Configura arquivos dos usuários em /starlight
-# - Compila imagem customizada "starlight" (Node 24.22.1) para este dispositivo
-# - Sobe container "starlight" com todos os devices para detecção de GPU
+# Starlight VPS Panel — Script de Instalação Automatizada (Docker Rootless)
+# - Cria usuário não-root dedicado (padrão: starlight) e configura Docker Rootless
+#   com socket em /run/user/{uid}/docker.sock (containers enxergam root por dentro,
+#   mas rodam como usuário comum no host)
+# - Habilita portas 80/443 no Rootless Docker para o Traefik v3
+# - Baixa o painel via repositório Git em /opt/starlight e dados em /starlight
+# - Compila imagens "starlight" e "starlight-ide" (Node 24.22.1)
+# - Sobe o container "starlight" SEM --privileged, expondo apenas devices de GPU
 # ==============================================================================
 
 PANEL_DIR="/opt/starlight"
 USER_DATA_DIR="/starlight"
 IMAGE_NAME="starlight"
+IDE_IMAGE_NAME="starlight-ide"
+THEIA_IMAGE_NAME="starlight-theia"
 CONTAINER_NAME="starlight"
 TRAEFIK_CONTAINER="traefik"
+INTERNAL_NETWORK="starlight_internal"
 
+STARLIGHT_USER="${STARLIGHT_USER:-starlight}"
 STARLIGHT_REPO="${STARLIGHT_REPO:-https://github.com/RyanPhpJs/starlight.git}"
 STARLIGHT_BRANCH="${STARLIGHT_BRANCH:-main}"
 PANEL_PORT="${PANEL_PORT:-2053}"
 SSL_DOMAIN="${SSL_DOMAIN:-}"
+
+STARLIGHT_UID=""
+STARLIGHT_HOME=""
+DOCKER_SOCK=""
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -39,6 +49,7 @@ usage() {
 Uso: sudo bash install.sh [opções]
 
 Opções:
+  --user <usuario>    Usuário não-root do Docker Rootless (padrão: starlight)
   --repo <url>        URL do repositório Git do Starlight Panel (ou env STARLIGHT_REPO)
   --branch <branch>   Branch Git a instalar (padrão: main)
   --port <porta>      Porta HTTPS do painel (padrão: 2053)
@@ -46,12 +57,16 @@ Opções:
   -h, --help          Exibe esta ajuda
 
 Exemplo:
-  sudo bash install.sh --repo https://github.com/seu-usuario/starlight-panel.git
+  sudo bash install.sh --port 2053
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --user)
+      STARLIGHT_USER="${2:-}"
+      shift 2
+      ;;
     --repo)
       STARLIGHT_REPO="${2:-}"
       shift 2
@@ -61,7 +76,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --port)
-      PANEL_PORT="${2:-8300}"
+      PANEL_PORT="${2:-2053}"
       shift 2
       ;;
     --ssl-domain)
@@ -80,9 +95,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# 1. Verificação de root
+# 1. Verificação de root (necessário apenas no instalador para criar usuário, sysctl e pacotes)
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-  log_error "Execute este script como root (ex.: sudo bash install.sh)."
+  log_error "Execute o instalador como root (ex.: sudo bash install.sh). O Docker e o painel rodarão como usuário não-root (${STARLIGHT_USER})."
+  exit 1
+fi
+
+if [[ -z "$STARLIGHT_USER" || "$STARLIGHT_USER" == "root" || ! "$STARLIGHT_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+  log_error "Nome de usuário inválido para Docker Rootless: '${STARLIGHT_USER}' (não pode ser root)."
   exit 1
 fi
 
@@ -91,7 +111,6 @@ if [[ ! "$PANEL_PORT" =~ ^[0-9]+$ ]] || (( PANEL_PORT < 1 || PANEL_PORT > 65535 
   exit 1
 fi
 
-# Solicita URL do repositório Git se não informada
 if [[ -z "$STARLIGHT_REPO" ]]; then
   if [[ -d "$PANEL_DIR/.git" ]]; then
     STARLIGHT_REPO="$(git -C "$PANEL_DIR" remote get-url origin 2>/dev/null || true)"
@@ -109,11 +128,41 @@ if [[ -z "$STARLIGHT_REPO" ]]; then
   exit 1
 fi
 
+# Executa comandos como o usuário não-root com XDG_RUNTIME_DIR/DBUS/DOCKER_HOST configurados
+run_as_starlight() {
+  local runtime_dir="/run/user/${STARLIGHT_UID}"
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$STARLIGHT_USER" -- env \
+      HOME="$STARLIGHT_HOME" \
+      USER="$STARLIGHT_USER" \
+      LOGNAME="$STARLIGHT_USER" \
+      XDG_RUNTIME_DIR="$runtime_dir" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=${runtime_dir}/bus" \
+      DOCKER_HOST="unix://${DOCKER_SOCK}" \
+      PATH="${STARLIGHT_HOME}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+      "$@"
+  else
+    su -s /bin/bash "$STARLIGHT_USER" -c '
+      export HOME="$1" USER="$2" LOGNAME="$2" XDG_RUNTIME_DIR="$3"
+      export DBUS_SESSION_BUS_ADDRESS="unix:path=$3/bus"
+      export DOCKER_HOST="unix://$4"
+      export PATH="$1/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      shift 4
+      exec "$@"
+    ' -- _ "$STARLIGHT_HOME" "$STARLIGHT_USER" "$runtime_dir" "$DOCKER_SOCK" "$@"
+  fi
+}
+
+rdocker() {
+  run_as_starlight docker "$@"
+}
+
 echo -e "${CYAN}${BOLD}"
 echo "=========================================================="
-echo "           Starlight VPS Panel — Instalador               "
+echo "     Starlight VPS Panel — Instalador (Docker Rootless)   "
 echo "=========================================================="
 echo -e "${NC}"
+log_info "Usuário Rootless:  ${STARLIGHT_USER} (sem root no host)"
 log_info "Painel:            ${PANEL_DIR}"
 log_info "Arquivos usuários: ${USER_DATA_DIR}"
 log_info "Repositório Git:   ${STARLIGHT_REPO} (branch: ${STARLIGHT_BRANCH})"
@@ -121,62 +170,210 @@ log_info "Imagem Docker:     ${IMAGE_NAME} (Node 24.22.1)"
 log_info "Porta HTTPS:       ${PANEL_PORT}"
 echo ""
 
-# 2. Instalar pré-requisitos do sistema
+# 2. Instalar pré-requisitos do sistema (incluindo uidmap, slirp4netns, dbus-user-session, setcap)
 install_prerequisites() {
-  log_info "Verificando dependências básicas (curl, git, openssl, ca-certificates)..."
+  log_info "Verificando dependências básicas e suporte a Docker Rootless..."
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y >/dev/null
-    apt-get install -y --no-install-recommends ca-certificates curl git gnupg openssl >/dev/null
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      gnupg \
+      openssl \
+      uidmap \
+      dbus-user-session \
+      slirp4netns \
+      fuse-overlayfs \
+      libcap2-bin \
+      systemd-container >/dev/null 2>&1 || \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl git gnupg openssl uidmap dbus-user-session slirp4netns fuse-overlayfs libcap2-bin >/dev/null
   elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y ca-certificates curl git openssl >/dev/null
+    dnf install -y ca-certificates curl git openssl shadow-utils slirp4netns fuse-overlayfs libcap >/dev/null
   elif command -v yum >/dev/null 2>&1; then
-    yum install -y ca-certificates curl git openssl >/dev/null
+    yum install -y ca-certificates curl git openssl shadow-utils slirp4netns fuse-overlayfs libcap >/dev/null
   elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache ca-certificates curl git openssl bash >/dev/null
+    apk add --no-cache ca-certificates curl git openssl bash shadow-uidmap slirp4netns fuse-overlayfs libcap >/dev/null
   else
-    log_warn "Gerenciador de pacotes não reconhecido; assumindo curl, git e openssl já instalados."
+    log_warn "Gerenciador de pacotes não reconhecido; assumindo dependências já instaladas."
   fi
 
-  for bin in curl git openssl; do
+  for bin in curl git openssl newuidmap newgidmap; do
     if ! command -v "$bin" >/dev/null 2>&1; then
       log_error "Dependência obrigatória não encontrada: $bin"
       exit 1
     fi
   done
-  log_ok "Dependências básicas prontas."
+  log_ok "Dependências básicas e suporte a user namespaces prontos."
 }
 
-# 3. Instalar e iniciar o Docker
-install_docker() {
+# 3. Criar/configurar usuário não-root dedicado para o Docker Rootless
+ensure_starlight_user() {
+  if id -u "$STARLIGHT_USER" >/dev/null 2>&1; then
+    log_ok "Usuário '${STARLIGHT_USER}' já existe."
+  else
+    log_info "Criando usuário não-root '${STARLIGHT_USER}'..."
+    useradd -m -s /bin/bash "$STARLIGHT_USER"
+    log_ok "Usuário '${STARLIGHT_USER}' criado."
+  fi
+
+  STARLIGHT_UID="$(id -u "$STARLIGHT_USER")"
+  STARLIGHT_HOME="$(getent passwd "$STARLIGHT_USER" | cut -d: -f6)"
+  DOCKER_SOCK="/run/user/${STARLIGHT_UID}/docker.sock"
+
+  if [[ -z "$STARLIGHT_UID" || "$STARLIGHT_UID" -eq 0 ]]; then
+    log_error "UID inválido para usuário rootless: ${STARLIGHT_UID}."
+    exit 1
+  fi
+
+  # Garante acesso aos grupos de GPU (DRM/ROCm/VAAPI) sem precisar de root nem --privileged
+  for grp in video render; do
+    if getent group "$grp" >/dev/null 2>&1; then
+      usermod -aG "$grp" "$STARLIGHT_USER" >/dev/null 2>&1 || true
+    fi
+  done
+
+  # Garante faixas subuid/subgid para mapeamento de UID/GID rootless
+  touch /etc/subuid /etc/subgid
+  if ! grep -q "^${STARLIGHT_USER}:" /etc/subuid 2>/dev/null; then
+    usermod --add-subuids 100000-165535 "$STARLIGHT_USER" 2>/dev/null || \
+      echo "${STARLIGHT_USER}:100000:65536" >> /etc/subuid
+  fi
+  if ! grep -q "^${STARLIGHT_USER}:" /etc/subgid 2>/dev/null; then
+    usermod --add-subgids 100000-165535 "$STARLIGHT_USER" 2>/dev/null || \
+      echo "${STARLIGHT_USER}:100000:65536" >> /etc/subgid
+  fi
+
+  log_ok "Usuário '${STARLIGHT_USER}' (UID=${STARLIGHT_UID}) pronto. Socket rootless: ${DOCKER_SOCK}"
+}
+
+# 4. Instalar Docker e configurar o daemon em modo Rootless (/run/user/{uid}/docker.sock)
+install_docker_rootless() {
   if command -v docker >/dev/null 2>&1; then
-    log_ok "Docker já instalado: $(docker --version)"
+    log_ok "Docker CLI já instalado: $(docker --version)"
   else
     log_info "Instalando Docker via script oficial (get.docker.com)..."
     curl -fsSL https://get.docker.com | sh
     log_ok "Docker instalado: $(docker --version)"
   fi
 
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl enable docker >/dev/null 2>&1 || true
-    systemctl start docker >/dev/null 2>&1 || true
-  elif command -v service >/dev/null 2>&1; then
-    service docker start >/dev/null 2>&1 || true
+  if ! command -v dockerd-rootless-setuptool.sh >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      apt-get install -y --no-install-recommends docker-ce-rootless-extras >/dev/null 2>&1 || true
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y docker-ce-rootless-extras >/dev/null 2>&1 || true
+    fi
   fi
 
+  # Desativa daemon Docker rootful para que tudo rode isolado sob o daemon Rootless
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now docker.service docker.socket >/dev/null 2>&1 || true
+  fi
+
+  # Permite portas 80 e 443 no Docker Rootless (para o Traefik)
+  log_info "Configurando sysctl para liberar portas 80/443 no Docker Rootless (Traefik)..."
+  cat > /etc/sysctl.d/99-starlight-rootless.conf <<EOF
+# Permite que o Docker Rootless (Traefik) faça bind nas portas 80 e 443
+net.ipv4.ip_unprivileged_port_start=80
+EOF
+  sysctl --system >/dev/null 2>&1 || sysctl -w net.ipv4.ip_unprivileged_port_start=80 >/dev/null 2>&1 || true
+
+  # Também aplica CAP_NET_BIND_SERVICE no binário rootlesskit como reforço
+  local rootlesskit_bin
+  rootlesskit_bin="$(command -v rootlesskit 2>/dev/null || echo "${STARLIGHT_HOME}/bin/rootlesskit")"
+  if [[ -x "$rootlesskit_bin" ]] && command -v setcap >/dev/null 2>&1; then
+    setcap cap_net_bind_service=ep "$rootlesskit_bin" 2>/dev/null || true
+  fi
+
+  # Ubuntu 24.04+: garante perfil AppArmor permitindo userns para rootlesskit
+  if [[ -d /etc/apparmor.d && -x "$rootlesskit_bin" ]]; then
+    local aa_name
+    aa_name="$(echo "$rootlesskit_bin" | sed -e 's@^/@@' -e 's@/@.@g')"
+    local aa_file="/etc/apparmor.d/${aa_name}"
+    if [[ ! -f "$aa_file" ]]; then
+      cat > "$aa_file" <<EOF
+abi <abi/4.0>,
+include <tunables/global>
+
+"${rootlesskit_bin}" flags=(unconfined) {
+  userns,
+  include if exists <local/${aa_name}>
+}
+EOF
+      systemctl reload apparmor.service >/dev/null 2>&1 || \
+        systemctl restart apparmor.service >/dev/null 2>&1 || \
+        apparmor_parser -r "$aa_file" >/dev/null 2>&1 || true
+      log_ok "Perfil AppArmor para rootlesskit configurado em ${aa_file}."
+    fi
+  fi
+
+  # Habilita lingering do systemd para manter o Docker Rootless ativo após logout/reboot
+  if command -v loginctl >/dev/null 2>&1; then
+    loginctl enable-linger "$STARLIGHT_USER" >/dev/null 2>&1 || true
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl start "user@${STARLIGHT_UID}.service" >/dev/null 2>&1 || true
+  fi
+
+  local runtime_dir="/run/user/${STARLIGHT_UID}"
+  local bus_tries=0
+  until [[ -S "${runtime_dir}/bus" ]]; do
+    bus_tries=$((bus_tries + 1))
+    if (( bus_tries > 15 )); then
+      break
+    fi
+    sleep 1
+  done
+
+  # Executa dockerd-rootless-setuptool.sh como usuário não-root
+  if [[ ! -f "${STARLIGHT_HOME}/.config/systemd/user/docker.service" ]]; then
+    log_info "Inicializando Docker Rootless para '${STARLIGHT_USER}'..."
+    if command -v dockerd-rootless-setuptool.sh >/dev/null 2>&1; then
+      run_as_starlight dockerd-rootless-setuptool.sh install
+    else
+      run_as_starlight bash -c 'curl -fsSL https://get.docker.com/rootless | sh'
+    fi
+  fi
+
+  # Reaplica setcap caso o instalador rootless tenha instalado rootlesskit em ~/bin
+  if [[ -x "${STARLIGHT_HOME}/bin/rootlesskit" ]] && command -v setcap >/dev/null 2>&1; then
+    setcap cap_net_bind_service=ep "${STARLIGHT_HOME}/bin/rootlesskit" 2>/dev/null || true
+  fi
+
+  # Garante DOCKER_HOST persistido no perfil do usuário starlight
+  local bashrc="${STARLIGHT_HOME}/.bashrc"
+  touch "$bashrc"
+  if ! grep -q "DOCKER_HOST=unix:///run/user/${STARLIGHT_UID}/docker.sock" "$bashrc" 2>/dev/null; then
+    cat >> "$bashrc" <<EOF
+
+# Starlight Panel (Docker Rootless)
+export XDG_RUNTIME_DIR=/run/user/${STARLIGHT_UID}
+export DOCKER_HOST=unix:///run/user/${STARLIGHT_UID}/docker.sock
+EOF
+    chown "${STARLIGHT_USER}:${STARLIGHT_USER}" "$bashrc"
+  fi
+
+  # Habilita e inicia o serviço systemd --user do Docker Rootless
+  run_as_starlight systemctl --user daemon-reload >/dev/null 2>&1 || true
+  run_as_starlight systemctl --user enable --now docker.service >/dev/null 2>&1 || true
+
   local tries=0
-  until docker info >/dev/null 2>&1; do
+  until [[ -S "$DOCKER_SOCK" ]] && rdocker info >/dev/null 2>&1; do
     tries=$((tries + 1))
-    if (( tries > 20 )); then
-      log_error "O daemon do Docker não respondeu após aguardar a inicialização."
+    if (( tries > 25 )); then
+      log_error "O daemon Docker Rootless não respondeu em ${DOCKER_SOCK}."
+      run_as_starlight journalctl --user -u docker.service -n 30 --no-pager 2>/dev/null || true
       exit 1
     fi
     sleep 1
   done
-  log_ok "Daemon do Docker ativo."
+
+  log_ok "Docker Rootless ativo em ${DOCKER_SOCK} (usuário: ${STARLIGHT_USER}, UID=${STARLIGHT_UID})."
 }
 
-# 4. Baixar/atualizar o código do painel via Git em /opt/starlight
+# 5. Baixar/atualizar o código do painel via Git em /opt/starlight
 sync_panel_repository() {
   log_info "Preparando diretórios ${PANEL_DIR} e ${USER_DATA_DIR}..."
   mkdir -p \
@@ -210,12 +407,13 @@ sync_panel_repository() {
     "${PANEL_DIR}/conf/traefik/dynamic" \
     "${PANEL_DIR}/conf/traefik/plugins-local" \
     "${PANEL_DIR}/db" \
-    "${PANEL_DIR}/data/lsp"
+    "${PANEL_DIR}/data/lsp" \
+    "${PANEL_DIR}/data/ide-themes"
 
   log_ok "Código do painel pronto em ${PANEL_DIR}."
 }
 
-# 5. Configurar SSL autoassinado e conf/panel.json inicial (sem USER/PASS para ativar /setup)
+# 6. Configurar SSL autoassinado, conf/panel.json inicial e permissões para o usuário rootless
 configure_panel_files() {
   local key_path="${PANEL_DIR}/conf/ssl/key.pem"
   local cert_path="${PANEL_DIR}/conf/ssl/cert.pem"
@@ -274,16 +472,25 @@ EOF
   else
     log_ok "${conf_path} já existe — preservando credenciais e configurações atuais."
   fi
+
+  # Transfere propriedade para o usuário rootless (no host: starlight; dentro do container: root)
+  chown -R "${STARLIGHT_USER}:${STARLIGHT_USER}" "$PANEL_DIR" "$USER_DATA_DIR"
+  log_ok "Permissões aplicadas para o usuário rootless '${STARLIGHT_USER}' em ${PANEL_DIR} e ${USER_DATA_DIR}."
 }
 
-# 6. Instalar e iniciar Traefik v3 com plugin local Cloudflare IP AllowList
+# 7. Instalar e iniciar Traefik v3 no Docker Rootless com portas 80 e 443
 setup_traefik() {
-  log_info "Baixando imagem oficial traefik:v3..."
-  docker pull traefik:v3 >/dev/null
+  if ! rdocker network inspect "$INTERNAL_NETWORK" >/dev/null 2>&1; then
+    log_info "Criando rede interna Docker '${INTERNAL_NETWORK}'..."
+    rdocker network create "$INTERNAL_NETWORK" >/dev/null
+  fi
 
-  if docker ps -a --format '{{.Names}}' | grep -qx "$TRAEFIK_CONTAINER"; then
+  log_info "Baixando imagem oficial traefik:v3 no Docker Rootless..."
+  rdocker pull traefik:v3 >/dev/null
+
+  if rdocker ps -a --format '{{.Names}}' | grep -qx "$TRAEFIK_CONTAINER"; then
     log_info "Recriando container ${TRAEFIK_CONTAINER} com os volumes de ${PANEL_DIR}..."
-    docker rm -f "$TRAEFIK_CONTAINER" >/dev/null 2>&1 || true
+    rdocker rm -f "$TRAEFIK_CONTAINER" >/dev/null 2>&1 || true
   fi
 
   local traefik_args=(
@@ -301,55 +508,76 @@ setup_traefik() {
     )
   fi
 
-  docker run -d \
+  rdocker run -d \
     --name "$TRAEFIK_CONTAINER" \
     --restart unless-stopped \
-    --network host \
-    -v /var/run/docker.sock:/var/run/docker.sock:ro \
+    --network bridge \
+    -p 80:80 \
+    -p 443:443 \
+    --cap-drop=ALL \
+    --cap-add=NET_BIND_SERVICE \
+    --security-opt=no-new-privileges:true \
+    -v "${DOCKER_SOCK}:/var/run/docker.sock:ro" \
     -v "${PANEL_DIR}/conf/traefik/dynamic:/etc/traefik/dynamic:ro" \
     -v "${PANEL_DIR}/conf/traefik/plugins-local:/plugins-local:ro" \
     traefik:v3 \
     "${traefik_args[@]}" >/dev/null
 
-  log_ok "Traefik iniciado (portas 80/443, Docker provider e plugin local montado)."
+  # Reconecta o Traefik às redes de workspaces existentes (ws_*)
+  for ws_net in $(rdocker network ls --format '{{.Name}}' | grep '^ws_' || true); do
+    rdocker network connect "$ws_net" "$TRAEFIK_CONTAINER" >/dev/null 2>&1 || true
+  done
+
+  log_ok "Traefik iniciado em Docker Rootless (portas 80/443, sem privilégios extras, plugin local montado)."
 }
 
-# 7. Construir imagem Docker customizada "starlight" (Node 24.22.1) para este dispositivo
+# 8. Construir imagens Docker customizadas "starlight" e "starlight-ide" (Node 24.22.1)
 build_panel_image() {
-  log_info "Construindo imagem Docker '${IMAGE_NAME}' baseada em node:24.22.1-bookworm..."
-  docker build --pull -t "$IMAGE_NAME" "$PANEL_DIR"
+  log_info "Construindo imagem Docker '${IMAGE_NAME}' (Node 24.22.1) no Docker Rootless..."
+  rdocker build --pull -t "$IMAGE_NAME" "$PANEL_DIR"
   log_ok "Imagem '${IMAGE_NAME}' criada com sucesso."
+
+  if [[ -f "${PANEL_DIR}/Dockerfile.ide" ]]; then
+    log_info "Construindo imagem Docker isolada da IDE '${IDE_IMAGE_NAME}'..."
+    rdocker build -f "${PANEL_DIR}/Dockerfile.ide" -t "$IDE_IMAGE_NAME" "$PANEL_DIR"
+    log_ok "Imagem '${IDE_IMAGE_NAME}' criada com sucesso."
+  fi
 }
 
-# 8. Iniciar container do painel com todos os devices para detecção de GPU
+# 9. Iniciar container do painel SEM --privileged, expondo apenas devices de GPU e socket rootless
 start_panel_container() {
-  if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+  if rdocker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
     log_info "Removendo container anterior '${CONTAINER_NAME}'..."
-    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    rdocker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
   fi
 
   local docker_args=(
     -d
     --name "$CONTAINER_NAME"
     --restart unless-stopped
-    --network host
+    --network "$INTERNAL_NETWORK"
+    -p "${PANEL_PORT}:${PANEL_PORT}"
     --init
-    --privileged
+    --cap-drop=ALL
+    --security-opt=no-new-privileges:true
     -e "NODE_ENV=production"
+    -e "DOCKER_SOCKET=${DOCKER_SOCK}"
+    -e "STARLIGHT_PANEL_NETWORK=${INTERNAL_NETWORK}"
     -e "STARLIGHT_DATA_DIR=${USER_DATA_DIR}"
     -e "WORKSPACE_DIR=${USER_DATA_DIR}/workspaces"
     -e "STARLIGHT_BACKUPS_DIR=${USER_DATA_DIR}/backups"
+    -e "STARLIGHT_IDE_IMAGE=${IDE_IMAGE_NAME}"
+    -e "STARLIGHT_THEIA_IMAGE=${THEIA_IMAGE_NAME}"
     -e "PANEL_PORT=${PANEL_PORT}"
-    -v /var/run/docker.sock:/var/run/docker.sock
+    -v "${DOCKER_SOCK}:${DOCKER_SOCK}"
     -v "${PANEL_DIR}/conf:${PANEL_DIR}/conf"
     -v "${PANEL_DIR}/db:${PANEL_DIR}/db"
     -v "${PANEL_DIR}/data:${PANEL_DIR}/data"
     -v "${USER_DATA_DIR}:${USER_DATA_DIR}"
-    -v /dev:/dev
     -v /sys:/sys:ro
   )
 
-  # Adiciona explicitamente devices de GPU presentes no host (Intel iGPU/Arc, AMD ROCm/DRI, NVIDIA)
+  # Expõe exclusivamente os devices de GPU presentes no host (sem --privileged e sem montar /dev inteiro)
   if [[ -e /dev/dri ]]; then
     docker_args+=(--device /dev/dri:/dev/dri)
   fi
@@ -364,26 +592,27 @@ start_panel_container() {
   done
   shopt -u nullglob
 
-  # Habilita --gpus all automaticamente caso NVIDIA Container Runtime esteja configurado no Docker
-  if docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -qi 'nvidia'; then
+  # Habilita --gpus all automaticamente caso NVIDIA Container Runtime esteja configurado no Docker Rootless
+  if rdocker info --format '{{json .Runtimes}}' 2>/dev/null | grep -qi 'nvidia'; then
     log_info "NVIDIA Container Runtime detectado — habilitando --gpus all."
     docker_args+=(--gpus all)
   fi
 
-  log_info "Iniciando container '${CONTAINER_NAME}'..."
-  docker run "${docker_args[@]}" "$IMAGE_NAME" >/dev/null
+  log_info "Iniciando container '${CONTAINER_NAME}' (sem --privileged, Docker Rootless)..."
+  rdocker run "${docker_args[@]}" "$IMAGE_NAME" >/dev/null
 
   sleep 2
-  if ! docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+  if ! rdocker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
     log_error "O container '${CONTAINER_NAME}' não permaneceu em execução. Logs:"
-    docker logs --tail 40 "$CONTAINER_NAME" || true
+    rdocker logs --tail 40 "$CONTAINER_NAME" || true
     exit 1
   fi
-  log_ok "Container '${CONTAINER_NAME}' em execução!"
+  log_ok "Container '${CONTAINER_NAME}' em execução (sem privilégios, usuário rootless '${STARLIGHT_USER}')!"
 }
 
 install_prerequisites
-install_docker
+ensure_starlight_user
+install_docker_rootless
 sync_panel_repository
 configure_panel_files
 setup_traefik
@@ -394,15 +623,19 @@ SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
 
 echo ""
 echo -e "${GREEN}${BOLD}==========================================================${NC}"
-echo -e "${GREEN}${BOLD}  Starlight VPS Panel instalado com sucesso!${NC}"
+echo -e "${GREEN}${BOLD}  Starlight VPS Panel instalado com sucesso (Rootless)!   ${NC}"
 echo -e "${GREEN}${BOLD}==========================================================${NC}"
+echo -e "  Usuário Rootless:     ${BOLD}${STARLIGHT_USER}${NC} (UID=${STARLIGHT_UID})"
+echo -e "  Socket Docker:        ${BOLD}${DOCKER_SOCK}${NC}"
 echo -e "  Painel (Instalação):  ${BOLD}${PANEL_DIR}${NC}"
 echo -e "  Dados dos Usuários:   ${BOLD}${USER_DATA_DIR}${NC}"
-echo -e "  Imagem construída:    ${BOLD}${IMAGE_NAME}${NC} (node:24.22.1-bookworm)"
-echo -e "  Containers ativos:    ${BOLD}${TRAEFIK_CONTAINER}${NC}, ${BOLD}${CONTAINER_NAME}${NC}"
+echo -e "  Imagem construída:    ${BOLD}${IMAGE_NAME}${NC} (node:24.22.1-bookworm, sem --privileged)"
+echo -e "  Containers ativos:    ${BOLD}${TRAEFIK_CONTAINER}${NC} (80/443), ${BOLD}${CONTAINER_NAME}${NC} (${PANEL_PORT})"
 echo ""
 echo -e "  Acesse no navegador para concluir a primeira execução:"
 echo -e "  ${CYAN}${BOLD}https://${SERVER_IP}:${PANEL_PORT}/setup${NC}"
 echo ""
-echo -e "  Logs em tempo real:   ${BOLD}docker logs -f ${CONTAINER_NAME}${NC}"
+echo -e "  Comandos Docker (como usuário rootless):"
+echo -e "  ${BOLD}sudo -u ${STARLIGHT_USER} DOCKER_HOST=unix://${DOCKER_SOCK} docker ps${NC}"
+echo -e "  ${BOLD}sudo -u ${STARLIGHT_USER} DOCKER_HOST=unix://${DOCKER_SOCK} docker logs -f ${CONTAINER_NAME}${NC}"
 echo ""

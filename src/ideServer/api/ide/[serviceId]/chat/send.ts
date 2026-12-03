@@ -1,5 +1,5 @@
 import { route, z } from "@app/router";
-import { sendIdeChatMessage } from "../../../../../src/sys/ideChat";
+import { sendIdeChatMessage } from "../../../../../sys/ideChat";
 
 export const post = route(
   {

@@ -1,7 +1,7 @@
 import os from "os";
 import express, { Router, type Request, type Response } from "express";
 import { RouteError } from "@app/router";
-import { isAuthenticated, requireAuthApi, requireAuthPage } from "../../src/sys/auth";
+import { isAuthenticated, requireAuthApi } from "../../src/sys/auth";
 import {
   downloadBackupFile,
   importAppServiceBackupBuffer,
@@ -111,18 +111,6 @@ export function createPanelRouter(): Router {
         },
       ],
     });
-  });
-
-  router.get("/ide/:serviceId", requireAuthPage, (req: Request, res: Response) => {
-    const html = renderBaseView("Starlight IDE", {
-      page: "ide",
-      authenticated: true,
-      user: req.session.user || null,
-      serviceId: String(req.params.serviceId || ""),
-    });
-
-    res.setHeader("Cache-Control", "no-store");
-    res.type("html").send(html);
   });
 
   router.use((req: Request, res: Response) => {

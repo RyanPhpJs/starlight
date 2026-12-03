@@ -791,14 +791,9 @@ export function IdePage(props: IdePageProps) {
 
   function getFilesApiBase(svc?: AppServiceDetails | null): string | null {
     var target = svc || serviceRef.current;
-    if (!target) return null;
-    return (
-      "/workspaces/" +
-      encodeURIComponent(target.workspaceId) +
-      "/services/" +
-      encodeURIComponent(target.id) +
-      "/files"
-    );
+    var svcId = target ? target.id : props.serviceId;
+    if (!svcId) return null;
+    return "/ide/" + encodeURIComponent(svcId) + "/files";
   }
 
   function loadDirectory(dirRel: string, svcOverride?: AppServiceDetails): Promise<FileListResult | null> {
@@ -2973,7 +2968,9 @@ export function IdePage(props: IdePageProps) {
     setOvsxLoading(true);
     setOvsxError(null);
     api
-      .get<ApiEnvelope<{ items: OpenVsxSearchItem[] }>>("/ide/themes/search", {
+      .get<ApiEnvelope<{ items: OpenVsxSearchItem[] }>>(
+        "/ide/" + encodeURIComponent(props.serviceId) + "/themes/search",
+        {
         params: { q: q.trim() || "theme", size: 20 },
       })
       .then(function (res) {
@@ -3002,7 +2999,7 @@ export function IdePage(props: IdePageProps) {
           extension: InstalledThemeExtension;
           installed: InstalledThemeExtension[];
         }>
-      >("/ide/themes", {
+      >("/ide/" + encodeURIComponent(props.serviceId) + "/themes", {
         namespace: item.namespace,
         name: item.name,
       })
@@ -3049,7 +3046,9 @@ export function IdePage(props: IdePageProps) {
     }
 
     api
-      .delete<ApiEnvelope<{ installed: InstalledThemeExtension[] }>>("/ide/themes", {
+      .delete<ApiEnvelope<{ installed: InstalledThemeExtension[] }>>(
+        "/ide/" + encodeURIComponent(props.serviceId) + "/themes",
+        {
         extensionId: ext.id,
       })
       .then(function (res) {

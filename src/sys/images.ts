@@ -92,7 +92,7 @@ const IMAGE_ID_REGEX = /^[0-9a-f]{32}$/i;
 const IMAGE_NAME_REGEX = /^[a-z0-9]+(?:[._\/-][a-z0-9]+)*$/;
 const IMAGE_TAG_REGEX = /^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,127}$/;
 
-const PROTECTED_CORE_IMAGES = new Set(["traefik", "starlight"]);
+const PROTECTED_CORE_IMAGES = new Set(["traefik", "starlight", "starlight-ide", "starlight-theia"]);
 const PROTECTED_DB_IMAGES = new Set([
   "postgres",
   "postgresql",

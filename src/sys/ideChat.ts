@@ -1,4 +1,5 @@
 import { RouteError } from "@app/router";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -738,23 +739,10 @@ async function runCommandInIdeContainer(
   const meta = findAppServiceFastMetaByServiceId(serviceId);
   const resolvedCwd = resolveSafeServicePath(meta, cwdRel);
   touchIdeSessionActivity(serviceId);
-  const containerInfo = await ensureIdeShellContainer(serviceId);
-
-  const container = docker.getContainer(containerInfo.containerName);
-  const exec = await container.exec({
-    Cmd: ["/bin/sh", "-c", trimmedCmd],
-    AttachStdin: false,
-    AttachStdout: true,
-    AttachStderr: true,
-    Tty: false,
-    WorkingDir: resolvedCwd.displayPath,
-    Env: ["NO_COLOR=1", "TERM=dumb"],
-  });
-
-  const stream: Duplex = await exec.start({ hijack: true, stdin: false, Tty: false });
-  const stdoutPass = new PassThrough();
-  const stderrPass = new PassThrough();
-  docker.modem.demuxStream(stream, stdoutPass, stderrPass);
+  const inIdeContainer = process.env.IDE_RUNNING_IN_CONTAINER === "1";
+  const containerInfo = inIdeContainer
+    ? null
+    : await ensureIdeShellContainer(serviceId);
 
   const outChunks: Buffer[] = [];
   const errChunks: Buffer[] = [];
@@ -764,39 +752,92 @@ async function runCommandInIdeContainer(
     totalBytes += chunk.length;
     arr.push(chunk);
   };
-  stdoutPass.on("data", (c: Buffer) => pushChunk(outChunks, c));
-  stderrPass.on("data", (c: Buffer) => pushChunk(errChunks, c));
 
   let timedOut = false;
-  await new Promise<void>((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        stream.destroy();
-      } catch {
-        // ignora
-      }
-      finish();
-    }, COMMAND_TIMEOUT_MS);
-
-    stream.on("end", finish);
-    stream.on("close", finish);
-    stream.on("error", finish);
-  });
-
   let exitCode: number | null = null;
-  try {
-    const inspect = await exec.inspect();
-    if (typeof inspect?.ExitCode === "number") exitCode = inspect.ExitCode;
-  } catch {
-    // ignora
+
+  if (process.env.IDE_RUNNING_IN_CONTAINER === "1") {
+    const cwdDir = fs.existsSync(resolvedCwd.fullPath) ? resolvedCwd.fullPath : meta.workDir;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const child = spawn("/bin/sh", ["-c", trimmedCmd], {
+        cwd: cwdDir,
+        env: { ...process.env, NO_COLOR: "1", TERM: "dumb" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finish();
+      }, COMMAND_TIMEOUT_MS);
+
+      child.stdout.on("data", (c: Buffer) => pushChunk(outChunks, c));
+      child.stderr.on("data", (c: Buffer) => pushChunk(errChunks, c));
+      child.on("close", (code) => {
+        exitCode = typeof code === "number" ? code : 0;
+        finish();
+      });
+      child.on("error", () => finish());
+    });
+  } else {
+    const container = docker.getContainer(containerInfo!.containerName);
+    const exec = await container.exec({
+      Cmd: ["/bin/sh", "-c", trimmedCmd],
+      AttachStdin: false,
+      AttachStdout: true,
+      AttachStderr: true,
+      Tty: false,
+      WorkingDir: resolvedCwd.displayPath,
+      Env: ["NO_COLOR=1", "TERM=dumb"],
+    });
+
+    const stream: Duplex = await exec.start({ hijack: true, stdin: false, Tty: false });
+    const stdoutPass = new PassThrough();
+    const stderrPass = new PassThrough();
+    docker.modem.demuxStream(stream, stdoutPass, stderrPass);
+
+    stdoutPass.on("data", (c: Buffer) => pushChunk(outChunks, c));
+    stderrPass.on("data", (c: Buffer) => pushChunk(errChunks, c));
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          stream.destroy();
+        } catch {
+          // ignora
+        }
+        finish();
+      }, COMMAND_TIMEOUT_MS);
+
+      stream.on("end", finish);
+      stream.on("close", finish);
+      stream.on("error", finish);
+    });
+
+    try {
+      const inspect = await exec.inspect();
+      if (typeof inspect?.ExitCode === "number") exitCode = inspect.ExitCode;
+    } catch {
+      // ignora
+    }
   }
 
   const stdout = Buffer.concat(outChunks).toString("utf8").trim();

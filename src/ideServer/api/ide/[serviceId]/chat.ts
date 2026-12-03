@@ -1,5 +1,5 @@
 import { route, z } from "@app/router";
-import { findAppServiceFastMetaByServiceId } from "../../../../src/sys/appServices";
+import { findAppServiceFastMetaByServiceId } from "../../../../sys/appServices";
 import {
   createIdeChat,
   deleteIdeChat,
@@ -9,7 +9,7 @@ import {
   renameIdeChat,
   sanitizeLlmConfig,
   saveWorkspaceLlmConfig,
-} from "../../../../src/sys/ideChat";
+} from "../../../../sys/ideChat";
 
 export const get = route({ params: ["serviceId"] }, async ({ params, request }) => {
   const meta = findAppServiceFastMetaByServiceId(params.serviceId);

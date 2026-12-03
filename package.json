@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
+    "build:ide": "node scripts/build-ide.mjs",
     "build:lsp": "node scripts/build-lsp-bundles.mjs",
     "start": "node scripts/build-client.mjs && node scripts/build-lsp-bundles.mjs && tsx index.ts",
     "dev": "REBUILD=1 tsx watch index.ts",

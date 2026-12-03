@@ -26,10 +26,14 @@ data/backups/*
 !data/backups/.CLEAN.txt
 data/lsp/*
 !data/lsp/.CLEAN.txt
+data/ide-themes/*
+!data/ide-themes/.CLEAN.txt
 
-# Assets compilados do frontend (gerados no build / Dockerfile)
+# Assets compilados do frontend e da IDE (gerados no build / Dockerfile)
 public/assets/*
 !public/assets/.CLEAN.txt
+public/ide-assets/*
+!public/ide-assets/.CLEAN.txt
 
 # Ambiente, segredos, instruções de IA, logs e arquivos temporários
 .git_token

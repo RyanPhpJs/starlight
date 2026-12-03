@@ -3,7 +3,7 @@ import {
   installOpenVsxTheme,
   listInstalledIdeThemes,
   uninstallOpenVsxTheme,
-} from "../../../../src/sys/ideThemes";
+} from "../../../../sys/ideThemes";
 
 export const get = route(async () => {
   return {

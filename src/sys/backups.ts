@@ -9,7 +9,7 @@ import { Writable } from "node:stream";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { open, type RootDatabase } from "lmdb";
-import { getAppServiceFastMeta } from "./appServices";
+import { dispatchAppServiceWebhooks, getAppServiceFastMeta } from "./appServices";
 import { ROOT_DIR } from "./config";
 import {
   assertSafeIdentifier,
@@ -636,6 +636,12 @@ export async function createAppServiceBackup(
     };
 
     await getDb().put(id, record);
+    void dispatchAppServiceWebhooks(
+      meta.workspaceId,
+      meta.id,
+      "service.backup",
+      `Backup "${fileName}" criado (${Math.round(archiveBuf.length / 1024)} KB) no provedor ${provider.name}.`
+    );
     return record;
   } catch (err: any) {
     if (err instanceof RouteError) throw err;

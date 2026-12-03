@@ -1,6 +1,10 @@
 import { RouteError } from "@app/router";
 import type { Request, Response } from "express";
-import { prepareServiceDownload } from "../../../../../../../src/sys/fileManager";
+import {
+  applySafeRawFileHeaders,
+  prepareServiceDownload,
+  SAFE_RAW_FILE_CSP,
+} from "../../../../../../../src/sys/fileManager";
 
 export const get = async (req: Request, res: Response) => {
   try {
@@ -24,13 +28,17 @@ export const get = async (req: Request, res: Response) => {
     const prepared = await prepareServiceDownload(workspaceId, serviceId, paths);
 
     if (prepared.mode === "file") {
-      res.download(prepared.fullPath, prepared.filename);
+      applySafeRawFileHeaders(res, prepared.filename, { forceOctetStream: true });
+      res.sendFile(prepared.fullPath, { dotfiles: "allow" });
       return;
     }
 
     const safeName = prepared.filename.replace(/["\r\n]/g, "_");
     res.setHeader("Content-Type", "application/zip");
     res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", SAFE_RAW_FILE_CSP);
+    res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Length", String(prepared.buffer.length));
     res.send(prepared.buffer);
   } catch (err: any) {

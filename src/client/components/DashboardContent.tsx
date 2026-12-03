@@ -16,6 +16,7 @@ import WorkspaceAppServiceFiles from "../pages/workspaces/service/FilesPage";
 import WorkspaceAppServiceCerts from "../pages/workspaces/service/CertsPage";
 import WorkspaceAppServiceGit from "../pages/workspaces/service/GitPage";
 import WorkspaceAppServiceBackups from "../pages/workspaces/service/BackupsPage";
+import WorkspaceAppServiceWebhooks from "../pages/workspaces/service/WebhookPage";
 import WorkspaceAppService from "../pages/workspaces/AppService";
 import WorkspaceView from "../pages/workspaces/View";
 import ImageList from "../pages/images/List";
@@ -48,6 +49,7 @@ export function DashboardContent() {
       {WorkspaceAppServiceCerts}
       {WorkspaceAppServiceGit}
       {WorkspaceAppServiceBackups}
+      {WorkspaceAppServiceWebhooks}
       {WorkspaceAppService}
       {WorkspaceEdit}
       {WorkspaceView}

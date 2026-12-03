@@ -1,5 +1,5 @@
 import { route, z } from "@app/router";
-import { decideIdeChatToolPermission } from "../../../../../src/sys/ideChat";
+import { decideIdeChatToolPermission } from "../../../../../sys/ideChat";
 
 export const post = route(
   {

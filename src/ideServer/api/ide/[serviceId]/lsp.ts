@@ -1,12 +1,12 @@
 import { route, z } from "@app/router";
-import { findAppServiceFastMetaByServiceId } from "../../../../src/sys/appServices";
+import { findAppServiceFastMetaByServiceId } from "../../../../sys/appServices";
 import {
   getFullWorkspaceLspCatalog,
   getLspCapabilitiesSummary,
   getWorkspaceLspCatalog,
   installWorkspaceLsp,
   uninstallWorkspaceLsp,
-} from "../../../../src/sys/lspManager";
+} from "../../../../sys/lspManager";
 
 export const get = route(
   {

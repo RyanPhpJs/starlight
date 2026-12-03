@@ -290,12 +290,24 @@ var onigLoadPromise: Promise<{
   createOnigString: (s: string) => OnigString;
 }> | null = null;
 
+function getVendorBase(): string {
+  if (
+    typeof window !== "undefined" &&
+    typeof (window as any).__IDE_VENDOR_BASE__ === "string" &&
+    (window as any).__IDE_VENDOR_BASE__
+  ) {
+    return (window as any).__IDE_VENDOR_BASE__;
+  }
+  return "/vendor";
+}
+
 function ensureOnigurumaLib() {
   if (onigLoadPromise) return onigLoadPromise;
-  onigLoadPromise = fetch("/vendor/onig/onig.wasm", { credentials: "same-origin" })
+  var onigUrl = getVendorBase() + "/onig/onig.wasm";
+  onigLoadPromise = fetch(onigUrl, { credentials: "same-origin" })
     .then(function (res) {
       if (!res.ok) {
-        throw new Error("Falha ao baixar /vendor/onig/onig.wasm (" + res.status + ")");
+        throw new Error("Falha ao baixar " + onigUrl + " (" + res.status + ")");
       }
       return res.arrayBuffer();
     })
@@ -330,7 +342,7 @@ function fetchGrammarByScope(scopeName: string): Promise<IRawGrammar | null> {
     return cached;
   }
 
-  var p = fetch("/vendor/grammars/" + encodeURIComponent(fileName) + ".json", {
+  var p = fetch(getVendorBase() + "/grammars/" + encodeURIComponent(fileName) + ".json", {
     credentials: "same-origin",
   })
     .then(function (res) {

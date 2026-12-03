@@ -1,0 +1,35 @@
+# Starlight IDE - Container isolado por serviço (Frontend Monaco + LSP + Terminal + Chat LLM + Agentes ACP)
+FROM node:24.22.1-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    IDE_PORT=3100 \
+    IDE_RUNNING_IN_CONTAINER=1 \
+    IDE_DEFAULT_LSP_DIR=/opt/starlight-lsp/default \
+    IDE_WORKSPACE_LSP_DIR=/opt/starlight-lsp/workspace \
+    IDE_THEMES_STORE_PATH=/opt/starlight-ide/data/ide-themes/ide-themes.json
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    gzip \
+    tar \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/starlight-ide
+
+COPY package.json package-lock.json ./
+COPY libs ./libs
+RUN npm ci --include=dev || npm install --include=dev
+
+COPY . .
+
+# Compila o bundle standalone da IDE (ide.<hash>.js + panel.<hash>.css) dentro da imagem starlight-ide
+RUN npm run build:ide && \
+    mkdir -p /opt/starlight-lsp/default /opt/starlight-lsp/workspace /opt/starlight-ide/data/ide-themes
+
+ENV NODE_ENV=production
+
+EXPOSE 3100
+
+CMD ["./node_modules/.bin/tsx", "src/ideServer/index.ts"]

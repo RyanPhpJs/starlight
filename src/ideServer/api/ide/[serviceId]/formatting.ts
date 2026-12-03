@@ -1,10 +1,10 @@
 import { route, z } from "@app/router";
-import { findAppServiceFastMetaByServiceId } from "../../../../src/sys/appServices";
+import { findAppServiceFastMetaByServiceId } from "../../../../sys/appServices";
 import {
   getWorkspaceFormattingConfig,
   runIdeFormattingTool,
   saveWorkspaceFormattingConfig,
-} from "../../../../src/sys/ideFormatting";
+} from "../../../../sys/ideFormatting";
 
 export const get = route({ params: ["serviceId"] }, async ({ params }) => {
   const meta = findAppServiceFastMetaByServiceId(params.serviceId);
