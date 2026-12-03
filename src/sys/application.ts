@@ -5,16 +5,27 @@ import express, { Router } from "express";
 import session from "express-session";
 import { createAuthRouter } from "../../app/routes/auth.routes";
 import { createPanelRouter } from "../../app/routes/panel.routes";
-import { loadServerConfig, PUBLIC_DIR, ROOT_DIR } from "./config";
+import {
+  ensureTraefikTlsProviderToken,
+  loadServerConfig,
+  PUBLIC_DIR,
+  ROOT_DIR,
+} from "./config";
 import { readdir } from "fs/promises";
 import { join } from "path";
 import { ensurePanelPasswordHashed, requireAuthApi } from "./auth";
 import {
+  buildTraefikDynamicTlsPayload,
   startAppServicesCronScheduler,
   startAppServicesDockerEventWatcher,
 } from "./appServices";
 import { attachIdeWebSocketProxy, mountIdeHttpProxy } from "./ideProxy";
 import { shutdownAllSubprocesses } from "./processManager";
+import {
+  ensureTraefikHttpTlsProviderEnabled,
+  TRAEFIK_TLS_ENDPOINT_PATH,
+  TRAEFIK_TLS_HEADER_NAME,
+} from "./traefikPlugin";
 import { open } from "lmdb";
 
 export class LmdbSessionStore extends session.Store {
@@ -171,8 +182,33 @@ export class Application {
   }
 
   private loadRoutes(): void {
-    this.app.use(createAuthRouter());
+    // Endpoint interno autenticado para o HTTP Provider do Traefik (--providers.http)
+    // servir certificados TLS autoassinados em memória, sem arquivos dinâmicos em disco.
+    const expectedTraefikToken = ensureTraefikTlsProviderToken();
+    const expectedTraefikHash = crypto
+      .createHash("sha256")
+      .update(expectedTraefikToken, "utf8")
+      .digest();
 
+    this.app.get(TRAEFIK_TLS_ENDPOINT_PATH, async (req, res) => {
+      const rawHeader = req.headers[TRAEFIK_TLS_HEADER_NAME.toLowerCase()];
+      const provided = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader || "";
+      const providedHash = crypto.createHash("sha256").update(String(provided), "utf8").digest();
+      if (!provided || !crypto.timingSafeEqual(providedHash, expectedTraefikHash)) {
+        res.status(401).json({ ok: false, error: "Unauthorized" });
+        return;
+      }
+
+      try {
+        const payload = await buildTraefikDynamicTlsPayload();
+        res.setHeader("Cache-Control", "no-store");
+        res.json(payload);
+      } catch {
+        res.status(500).json({ ok: false, error: "Failed to build TLS payload" });
+      }
+    });
+
+    this.app.use(createAuthRouter());
   }
 
   private loadTlsOptions(): https.ServerOptions {
@@ -247,6 +283,7 @@ export class Application {
     attachIdeWebSocketProxy(server, this.sessionMiddleware);
     startAppServicesCronScheduler();
     startAppServicesDockerEventWatcher();
+    void ensureTraefikHttpTlsProviderEnabled(listenPort).catch(() => {});
 
     return server.listen(listenPort, () => {
       console.log(`[panel] Servidor Express HTTPS rodando em https://localhost:${listenPort}`);

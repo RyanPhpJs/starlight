@@ -42,6 +42,7 @@ interface RawPanelConfig {
   };
   PANEL_SESSION_SECRET?: string;
   sessionSecret?: string;
+  TRAEFIK_TLS_TOKEN?: string;
 }
 
 export interface InitialViewState {
@@ -104,6 +105,30 @@ export function ensurePanelSessionSecret(): string {
   writeRawPanelConfigFile({
     ...existing,
     PANEL_SESSION_SECRET: generated,
+  });
+  return generated;
+}
+
+/**
+ * Garante um token criptográfico persistente (256 bits) usado exclusivamente pelo
+ * HTTP Provider interno do Traefik (`--providers.http`) para buscar certificados TLS
+ * autoassinados do painel em memória, sem usar arquivos dinâmicos em disco.
+ */
+export function ensureTraefikTlsProviderToken(): string {
+  const fromEnv = process.env.TRAEFIK_TLS_TOKEN?.trim();
+  if (fromEnv) return fromEnv;
+
+  const existing = readRawPanelConfigFile();
+  const currentToken =
+    typeof existing.TRAEFIK_TLS_TOKEN === "string" ? existing.TRAEFIK_TLS_TOKEN.trim() : "";
+  if (currentToken) {
+    return currentToken;
+  }
+
+  const generated = crypto.randomBytes(32).toString("hex");
+  writeRawPanelConfigFile({
+    ...existing,
+    TRAEFIK_TLS_TOKEN: generated,
   });
   return generated;
 }

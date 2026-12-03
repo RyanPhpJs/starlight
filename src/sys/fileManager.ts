@@ -1218,32 +1218,258 @@ export async function resolveUploadDestination(
 ): Promise<{ fullPath: string; relativePath: string; displayPath: string }> {
   const service = getAppServiceFastMeta(workspaceId, serviceId);
   const safeName = validateSafeBaseName(rawFileName);
-  const dirResolved = resolveSafeServicePath(service, rawDirPath);
-  await fsp.mkdir(dirResolved.fullPath, { recursive: true });
+  const displayRoot = service.containerWorkDir || DEFAULT_CONTAINER_WORKDIR;
+  const dirRel = normalizeRelativeInput(rawDirPath, displayRoot);
+  const rootDir = path.resolve(service.workDir);
+  await fsp.mkdir(rootDir, { recursive: true });
+  const realRoot = await fsp.realpath(rootDir);
 
-  const targetRel = dirResolved.relativePath
-    ? path.posix.join(dirResolved.relativePath, safeName)
-    : safeName;
-  const target = resolveSafeServicePath(service, targetRel);
-
-  return {
-    fullPath: target.fullPath,
-    relativePath: target.relativePath,
-    displayPath: target.displayPath,
-  };
+  const dirSegs = dirRel ? dirRel.split("/").filter(Boolean) : [];
+  const dirFh = await openSafeDirHandle(realRoot, dirSegs, { createMissing: true });
+  try {
+    const realDir = await verifyOpenHandleInsideRoot(dirFh, realRoot);
+    const targetRel = dirRel ? path.posix.join(dirRel, safeName) : safeName;
+    const fullPath = path.join(realDir, safeName);
+    assertRealPathAllowed(fullPath, realRoot);
+    return {
+      fullPath,
+      relativePath: targetRel,
+      displayPath: path.posix.join(displayRoot, targetRel),
+    };
+  } finally {
+    await dirFh.close().catch(() => {});
+  }
 }
 
-async function pickNonCollidingPath(destDir: string, baseName: string): Promise<string> {
-  let candidate = path.join(destDir, baseName);
-  if (!fs.existsSync(candidate)) return candidate;
+async function openParentDirForRelativePath(
+  realRoot: string,
+  relativePath: string,
+  options?: { createMissing?: boolean }
+): Promise<{ dirFh: fsp.FileHandle; dirReal: string; baseName: string }> {
+  const segments = relativePath.split("/").filter(Boolean);
+  const baseName = segments.pop();
+  if (!baseName || baseName === "." || baseName === ".." || baseName.includes("\0")) {
+    throw new RouteError(400, "Caminho inválido.");
+  }
+  const dirFh = await openSafeDirHandle(realRoot, segments, {
+    createMissing: Boolean(options?.createMissing),
+  });
+  try {
+    const dirReal = await verifyOpenHandleInsideRoot(dirFh, realRoot);
+    if (dirReal === realRoot && HIDDEN_INTERNAL_ROOT_ENTRIES.has(baseName)) {
+      throw new RouteError(403, "Pasta interna protegida do sistema.");
+    }
+    return { dirFh, dirReal, baseName };
+  } catch (err) {
+    await dirFh.close().catch(() => {});
+    throw err;
+  }
+}
+
+async function lstatOptionalAsync(p: string): Promise<fs.Stats | null> {
+  try {
+    return await fsp.lstat(p);
+  } catch (err: any) {
+    if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function pickNonCollidingNameInHandle(
+  destDirFh: fsp.FileHandle,
+  baseName: string
+): Promise<string> {
+  if (!(await lstatOptionalAsync(fdPath(destDirFh.fd, baseName)))) {
+    return baseName;
+  }
 
   const ext = path.extname(baseName);
   const stem = ext ? baseName.slice(0, -ext.length) : baseName;
   for (let i = 1; i <= 500; i++) {
-    candidate = path.join(destDir, `${stem}_copy${i}${ext}`);
-    if (!fs.existsSync(candidate)) return candidate;
+    const candidate = `${stem}_copy${i}${ext}`;
+    if (!(await lstatOptionalAsync(fdPath(destDirFh.fd, candidate)))) {
+      return candidate;
+    }
   }
-  return path.join(destDir, `${stem}_${Date.now()}${ext}`);
+  return `${stem}_${Date.now()}${ext}`;
+}
+
+/**
+ * Remove recursivamente um arquivo, link simbólico ou diretório operando exclusivamente
+ * sobre descritores abertos com `O_DIRECTORY | O_NOFOLLOW` e `/proc/self/fd/<fd>/<child>`.
+ * Elimina a brecha TOCTOU mesmo durante exclusões recursivas.
+ */
+async function removeEntrySafeFromDirHandle(
+  parentFh: fsp.FileHandle,
+  entryName: string,
+  realRoot: string,
+  depth: number = 0
+): Promise<void> {
+  if (depth > 128) {
+    throw new RouteError(400, "Profundidade máxima de diretório excedida na remoção.");
+  }
+  const entryProcPath = fdPath(parentFh.fd, entryName);
+  const st = await lstatOptionalAsync(entryProcPath);
+  if (!st) return;
+
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    try {
+      await fsp.unlink(entryProcPath);
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+    return;
+  }
+
+  let subFh: fsp.FileHandle;
+  try {
+    subFh = await fsp.open(entryProcPath, FD_O_RDONLY | FD_O_DIRECTORY | FD_O_NOFOLLOW);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return;
+    // Se a pasta foi trocada por um symlink nesse intervalo (corrida TOCTOU),
+    // apenas remove o symlink via unlink sem nunca seguir o destino!
+    if (err?.code === "ELOOP" || err?.code === "ENOTDIR") {
+      const racedStat = await lstatOptionalAsync(entryProcPath);
+      if (racedStat?.isSymbolicLink() || (racedStat && !racedStat.isDirectory())) {
+        await fsp.unlink(entryProcPath).catch(() => {});
+        return;
+      }
+    }
+    throw err;
+  }
+
+  try {
+    await verifyOpenHandleInsideRoot(subFh, realRoot);
+    const children = await fsp.readdir(fdPath(subFh.fd));
+    for (const child of children) {
+      await removeEntrySafeFromDirHandle(subFh, child, realRoot, depth + 1);
+    }
+  } finally {
+    await subFh.close().catch(() => {});
+  }
+
+  // rmdir nunca segue symlinks; se o diretório foi trocado por symlink após fechamento, falha seguro
+  try {
+    await fsp.rmdir(entryProcPath);
+  } catch (err: any) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+}
+
+/**
+ * Copia recursivamente um arquivo, link simbólico interno ou diretório usando apenas
+ * descritores abertos com `O_NOFOLLOW` e verificados em `/proc/self/fd`.
+ */
+async function copyEntrySafeBetweenHandles(
+  srcParentFh: fsp.FileHandle,
+  srcName: string,
+  destParentFh: fsp.FileHandle,
+  destName: string,
+  realRoot: string,
+  depth: number = 0
+): Promise<void> {
+  if (depth > 128) {
+    throw new RouteError(400, "Profundidade máxima de diretório excedida na cópia.");
+  }
+
+  const srcProcPath = fdPath(srcParentFh.fd, srcName);
+  const st = await lstatOptionalAsync(srcProcPath);
+  if (!st) return;
+
+  if (st.isSymbolicLink()) {
+    const srcParentReal = await verifyOpenHandleInsideRoot(srcParentFh, realRoot);
+    const linkTarget = await fsp.readlink(srcProcPath);
+    const resolvedTarget = path.resolve(srcParentReal, linkTarget);
+    assertRealPathAllowed(resolvedTarget, realRoot);
+    await fsp.symlink(linkTarget, fdPath(destParentFh.fd, destName));
+    return;
+  }
+
+  if (st.isDirectory()) {
+    let srcSubFh: fsp.FileHandle;
+    try {
+      srcSubFh = await fsp.open(srcProcPath, FD_O_RDONLY | FD_O_DIRECTORY | FD_O_NOFOLLOW);
+    } catch (err: any) {
+      if (err?.code === "ELOOP" || err?.code === "ENOTDIR") {
+        throw new RouteError(403, "Cópia através de link simbólico de diretório não é permitida.");
+      }
+      throw err;
+    }
+
+    try {
+      const srcSubReal = await verifyOpenHandleInsideRoot(srcSubFh, realRoot);
+      await fsp.mkdir(fdPath(destParentFh.fd, destName), 0o755);
+      const dstSubFh = await fsp.open(
+        fdPath(destParentFh.fd, destName),
+        FD_O_RDONLY | FD_O_DIRECTORY | FD_O_NOFOLLOW
+      );
+      try {
+        await verifyOpenHandleInsideRoot(dstSubFh, realRoot);
+        const children = await fsp.readdir(fdPath(srcSubFh.fd));
+        for (const child of children) {
+          if (srcSubReal === realRoot && HIDDEN_INTERNAL_ROOT_ENTRIES.has(child)) {
+            continue;
+          }
+          await copyEntrySafeBetweenHandles(srcSubFh, child, dstSubFh, child, realRoot, depth + 1);
+        }
+      } finally {
+        await dstSubFh.close().catch(() => {});
+      }
+    } finally {
+      await srcSubFh.close().catch(() => {});
+    }
+    return;
+  }
+
+  if (st.isFile()) {
+    let srcFh: fsp.FileHandle;
+    try {
+      srcFh = await fsp.open(srcProcPath, FD_O_RDONLY | FD_O_NOFOLLOW);
+    } catch (err: any) {
+      if (err?.code === "ELOOP") {
+        throw new RouteError(403, "Cópia através de link simbólico não é permitida.");
+      }
+      throw err;
+    }
+
+    try {
+      await verifyOpenHandleInsideRoot(srcFh, realRoot);
+      const srcStat = await srcFh.stat();
+      if (!srcStat.isFile()) return;
+
+      let dstFh: fsp.FileHandle;
+      try {
+        dstFh = await fsp.open(
+          fdPath(destParentFh.fd, destName),
+          FD_O_WRONLY | FD_O_CREAT | FD_O_EXCL | FD_O_NOFOLLOW,
+          srcStat.mode & 0o777
+        );
+      } catch (err: any) {
+        if (err?.code === "ELOOP") {
+          throw new RouteError(403, "Escrita através de link simbólico não é permitida.");
+        }
+        throw err;
+      }
+
+      try {
+        await verifyOpenHandleInsideRoot(dstFh, realRoot);
+        const chunk = Buffer.allocUnsafe(64 * 1024);
+        let position = 0;
+        while (true) {
+          const { bytesRead } = await srcFh.read(chunk, 0, chunk.length, position);
+          if (bytesRead === 0) break;
+          await dstFh.write(chunk, 0, bytesRead, position);
+          position += bytesRead;
+        }
+      } finally {
+        await dstFh.close().catch(() => {});
+      }
+    } finally {
+      await srcFh.close().catch(() => {});
+    }
+  }
 }
 
 export async function runServiceFileAction(
@@ -1258,15 +1484,15 @@ export async function runServiceFileAction(
   }
 ): Promise<{ ok: true; message: string; createdPath?: string }> {
   const service = getAppServiceFastMeta(workspaceId, serviceId);
-  await fsp.mkdir(service.workDir, { recursive: true });
+  const displayRoot = service.containerWorkDir || DEFAULT_CONTAINER_WORKDIR;
+  const rootDir = path.resolve(service.workDir);
+  await fsp.mkdir(rootDir, { recursive: true });
+  const realRoot = await fsp.realpath(rootDir);
 
   if (input.action === "mkdir") {
     const folderName = validateSafeBaseName(input.name || "");
-    const parent = resolveSafeServicePath(service, input.path);
-    const targetRel = parent.relativePath
-      ? path.posix.join(parent.relativePath, folderName)
-      : folderName;
-    const realRoot = await fsp.realpath(path.resolve(service.workDir));
+    const parentRel = normalizeRelativeInput(input.path, displayRoot);
+    const targetRel = parentRel ? path.posix.join(parentRel, folderName) : folderName;
     const dirFh = await openSafeDirHandle(realRoot, targetRel.split("/").filter(Boolean), {
       createMissing: true,
     });
@@ -1280,10 +1506,8 @@ export async function runServiceFileAction(
 
   if (input.action === "touch") {
     const fileName = validateSafeBaseName(input.name || "");
-    const parent = resolveSafeServicePath(service, input.path);
-    const targetRel = parent.relativePath
-      ? path.posix.join(parent.relativePath, fileName)
-      : fileName;
+    const parentRel = normalizeRelativeInput(input.path, displayRoot);
+    const targetRel = parentRel ? path.posix.join(parentRel, fileName) : fileName;
     const opened = await openSafeServiceFileForWrite(service, targetRel, {
       createParents: true,
       exclusive: true,
@@ -1298,22 +1522,32 @@ export async function runServiceFileAction(
 
   if (input.action === "rename") {
     const newName = validateSafeBaseName(input.name || "");
-    const source = resolveSafeServicePath(service, input.path);
-    if (!source.relativePath || !lstatOptionalSync(source.fullPath)) {
+    const sourceRel = normalizeRelativeInput(input.path, displayRoot);
+    if (!sourceRel) {
       throw new RouteError(404, "Item de origem não encontrado.");
     }
-    const parentRel = path.posix.dirname(source.relativePath);
-    const targetRel = parentRel === "." ? newName : path.posix.join(parentRel, newName);
-    const target = resolveSafeServicePath(service, targetRel);
-    if (lstatOptionalSync(target.fullPath)) {
-      throw new RouteError(409, `Já existe um item chamado "${newName}".`);
+
+    const { dirFh, baseName } = await openParentDirForRelativePath(realRoot, sourceRel);
+    try {
+      const srcStat = await lstatOptionalAsync(fdPath(dirFh.fd, baseName));
+      if (!srcStat) {
+        throw new RouteError(404, "Item de origem não encontrado.");
+      }
+      if (await lstatOptionalAsync(fdPath(dirFh.fd, newName))) {
+        throw new RouteError(409, `Já existe um item chamado "${newName}".`);
+      }
+
+      await fsp.rename(fdPath(dirFh.fd, baseName), fdPath(dirFh.fd, newName));
+      const parentRel = path.posix.dirname(sourceRel);
+      const targetRel = parentRel === "." ? newName : path.posix.join(parentRel, newName);
+      return {
+        ok: true,
+        message: `Renomeado para "${newName}".`,
+        createdPath: targetRel,
+      };
+    } finally {
+      await dirFh.close().catch(() => {});
     }
-    await fsp.rename(source.fullPath, target.fullPath);
-    return {
-      ok: true,
-      message: `Renomeado para "${newName}".`,
-      createdPath: target.relativePath,
-    };
   }
 
   if (input.action === "delete") {
@@ -1329,17 +1563,16 @@ export async function runServiceFileAction(
     }
 
     for (const rawTarget of targets) {
-      const resolved = resolveSafeServicePath(service, rawTarget, {
-        allowExternalFinalSymlink: true,
-      });
-      if (!resolved.relativePath) {
+      const targetRel = normalizeRelativeInput(rawTarget, displayRoot);
+      if (!targetRel) {
         throw new RouteError(403, "Não é permitido remover a pasta raiz do workdir.");
       }
-      const targetStat = lstatOptionalSync(resolved.fullPath);
-      if (targetStat?.isSymbolicLink()) {
-        await fsp.unlink(resolved.fullPath);
-      } else {
-        await fsp.rm(resolved.fullPath, { recursive: true, force: true });
+
+      const { dirFh, baseName } = await openParentDirForRelativePath(realRoot, targetRel);
+      try {
+        await removeEntrySafeFromDirHandle(dirFh, baseName, realRoot);
+      } finally {
+        await dirFh.close().catch(() => {});
       }
     }
 
@@ -1355,58 +1588,74 @@ export async function runServiceFileAction(
       throw new RouteError(400, "Nenhum item selecionado na área de transferência.");
     }
 
-    const destDir = resolveSafeServicePath(service, input.destination ?? input.path);
-    if (!fs.existsSync(destDir.fullPath) || !(await fsp.stat(destDir.fullPath)).isDirectory()) {
-      throw new RouteError(400, "Pasta de destino inválida.");
-    }
+    const destRel = normalizeRelativeInput(input.destination ?? input.path, displayRoot);
+    const destDisplayPath = destRel ? path.posix.join(displayRoot, destRel) : displayRoot;
+    const destSegs = destRel ? destRel.split("/").filter(Boolean) : [];
+    const destDirFh = await openSafeDirHandle(realRoot, destSegs);
 
-    for (const rawSrc of sources) {
-      const src = resolveSafeServicePath(service, rawSrc);
-      if (!src.relativePath || !fs.existsSync(src.fullPath)) continue;
+    try {
+      const destReal = await verifyOpenHandleInsideRoot(destDirFh, realRoot);
 
-      // Impede copiar/mover pasta para dentro de si mesma
-      if (
-        destDir.fullPath === src.fullPath ||
-        destDir.fullPath.startsWith(src.fullPath + path.sep)
-      ) {
-        throw new RouteError(
-          400,
-          `Não é possível ${input.action === "copy" ? "copiar" : "mover"} "${path.basename(src.fullPath)}" para dentro de si mesmo.`
-        );
-      }
+      for (const rawSrc of sources) {
+        const srcRel = normalizeRelativeInput(rawSrc, displayRoot);
+        if (!srcRel) continue;
 
-      const baseName = path.basename(src.fullPath);
-      const destPath =
-        input.action === "copy"
-          ? await pickNonCollidingPath(destDir.fullPath, baseName)
-          : path.join(destDir.fullPath, baseName);
+        const {
+          dirFh: srcParentFh,
+          dirReal: srcParentReal,
+          baseName: srcName,
+        } = await openParentDirForRelativePath(realRoot, srcRel);
 
-      if (destPath === src.fullPath) continue;
+        try {
+          const srcStat = await lstatOptionalAsync(fdPath(srcParentFh.fd, srcName));
+          if (!srcStat) continue;
 
-      if (input.action === "copy") {
-        await fsp.cp(src.fullPath, destPath, {
-          recursive: true,
-          force: false,
-          dereference: false,
-          verbatimSymlinks: true,
-        });
-      } else {
-        if (fs.existsSync(destPath)) {
-          const safeMoveDest = await pickNonCollidingPath(destDir.fullPath, baseName);
-          await fsp.rename(src.fullPath, safeMoveDest);
-        } else {
-          await fsp.rename(src.fullPath, destPath);
+          const srcActualFull = path.join(srcParentReal, srcName);
+          if (
+            destReal === srcActualFull ||
+            destReal.startsWith(srcActualFull + path.sep)
+          ) {
+            throw new RouteError(
+              400,
+              `Não é possível ${input.action === "copy" ? "copiar" : "mover"} "${srcName}" para dentro de si mesmo.`
+            );
+          }
+
+          if (input.action === "move" && destReal === srcParentReal) {
+            continue;
+          }
+
+          const destName = await pickNonCollidingNameInHandle(destDirFh, srcName);
+
+          if (input.action === "copy") {
+            await copyEntrySafeBetweenHandles(
+              srcParentFh,
+              srcName,
+              destDirFh,
+              destName,
+              realRoot
+            );
+          } else {
+            await fsp.rename(
+              fdPath(srcParentFh.fd, srcName),
+              fdPath(destDirFh.fd, destName)
+            );
+          }
+        } finally {
+          await srcParentFh.close().catch(() => {});
         }
       }
-    }
 
-    return {
-      ok: true,
-      message:
-        input.action === "copy"
-          ? `${sources.length} item(ns) copiado(s) para ${destDir.displayPath}.`
-          : `${sources.length} item(ns) movido(s) para ${destDir.displayPath}.`,
-    };
+      return {
+        ok: true,
+        message:
+          input.action === "copy"
+            ? `${sources.length} item(ns) copiado(s) para ${destDisplayPath}.`
+            : `${sources.length} item(ns) movido(s) para ${destDisplayPath}.`,
+      };
+    } finally {
+      await destDirFh.close().catch(() => {});
+    }
   }
 
   if (input.action === "compress") {
@@ -1415,25 +1664,26 @@ export async function runServiceFileAction(
       throw new RouteError(400, "Selecione pelo menos um arquivo ou pasta para compactar.");
     }
 
-    const destDir = resolveSafeServicePath(service, input.path);
+    const destRel = normalizeRelativeInput(input.path, displayRoot);
     const rawZipName = (input.name || "").trim();
     const defaultZipName = `arquivo_${Date.now()}.zip`;
     const baseZipName = validateSafeBaseName(
-      rawZipName ? (rawZipName.toLowerCase().endsWith(".zip") ? rawZipName : `${rawZipName}.zip`) : defaultZipName
+      rawZipName
+        ? rawZipName.toLowerCase().endsWith(".zip")
+          ? rawZipName
+          : `${rawZipName}.zip`
+        : defaultZipName
     );
-    const zipTargetRel = destDir.relativePath
-      ? path.posix.join(destDir.relativePath, baseZipName)
-      : baseZipName;
-    const zipTarget = resolveSafeServicePath(service, zipTargetRel);
+    const zipTargetRel = destRel ? path.posix.join(destRel, baseZipName) : baseZipName;
 
     const zipEntries: ZipSourceEntry[] = [];
     const sizeTracker = { totalBytes: 0 };
     const maxBytes = 100 * 1024 * 1024;
 
     for (const rawSrc of sources) {
-      const src = resolveSafeServicePath(service, rawSrc);
-      if (!src.relativePath) continue;
-      await collectZipEntriesSafe(service, src.relativePath, zipEntries, sizeTracker, maxBytes);
+      const srcRel = normalizeRelativeInput(rawSrc, displayRoot);
+      if (!srcRel) continue;
+      await collectZipEntriesSafe(service, srcRel, zipEntries, sizeTracker, maxBytes);
     }
 
     if (zipEntries.length === 0) {
@@ -1441,7 +1691,7 @@ export async function runServiceFileAction(
     }
 
     const zipBuf = buildZipBuffer(zipEntries);
-    const zipOpened = await openSafeServiceFileForWrite(service, zipTarget.relativePath, {
+    const zipOpened = await openSafeServiceFileForWrite(service, zipTargetRel, {
       createParents: true,
     });
     try {
@@ -1453,7 +1703,7 @@ export async function runServiceFileAction(
     return {
       ok: true,
       message: `Arquivo "${baseZipName}" criado com sucesso.`,
-      createdPath: zipTarget.relativePath,
+      createdPath: zipOpened.relativePath,
     };
   }
 
@@ -1469,6 +1719,7 @@ export async function prepareServiceDownload(
   | { mode: "zip"; buffer: Buffer; filename: string }
 > {
   const service = getAppServiceFastMeta(workspaceId, serviceId);
+  const displayRoot = service.containerWorkDir || DEFAULT_CONTAINER_WORKDIR;
   const cleaned = rawPaths.filter(Boolean);
 
   if (cleaned.length === 0) {
@@ -1498,9 +1749,9 @@ export async function prepareServiceDownload(
   const maxBytes = 100 * 1024 * 1024;
 
   for (const rawP of cleaned) {
-    const resolved = resolveSafeServicePath(service, rawP);
-    if (!resolved.relativePath) continue;
-    await collectZipEntriesSafe(service, resolved.relativePath, zipEntries, sizeTracker, maxBytes);
+    const rel = normalizeRelativeInput(rawP, displayRoot);
+    if (!rel) continue;
+    await collectZipEntriesSafe(service, rel, zipEntries, sizeTracker, maxBytes);
   }
 
   if (zipEntries.length === 0) {

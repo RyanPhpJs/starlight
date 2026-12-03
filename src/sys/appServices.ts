@@ -27,6 +27,7 @@ import {
 import { getShutdownAbortSignal, registerShutdownHook } from "./processManager";
 import {
   ensureTraefikCloudflarePluginEnabled,
+  ensureTraefikHttpTlsProviderEnabled,
   TRAEFIK_CF_PLUGIN_NAME,
 } from "./traefikPlugin";
 import {
@@ -744,6 +745,7 @@ function buildTraefikLabels(
 
     if (dom.https) {
       labels[`traefik.http.routers.${routerKey}.tls`] = "true";
+      labels[`traefik.http.routers.${routerKey}.tls.domains[0].main`] = dom.host;
       if (dom.certResolver === "letsencrypt") {
         labels[`traefik.http.routers.${routerKey}.tls.certresolver`] = "letsencrypt";
       }
@@ -759,8 +761,77 @@ function buildTraefikLabels(
 }
 
 /**
+ * Lê um arquivo PEM dentro de `data/certs` com O_NOFOLLOW + verificação em `/proc/self/fd`
+ * (sem nunca seguir symlinks para fora da pasta privada de certificados do painel).
+ */
+async function readSafeCertPemFile(filePath: string, realCertsRoot: string): Promise<string | null> {
+  if (!filePath) return null;
+  let fh: fsp.FileHandle | null = null;
+  try {
+    fh = await fsp.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const realOpened = await fsp.realpath(`/proc/self/fd/${fh.fd}`);
+    if (!realOpened.startsWith(realCertsRoot + path.sep)) {
+      return null;
+    }
+    const st = await fh.stat();
+    if (!st.isFile() || st.size === 0 || st.size > 256 * 1024) {
+      return null;
+    }
+    return await fh.readFile("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fh) await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * Monta o payload JSON de certificados TLS autoassinados para o HTTP Provider interno
+ * do Traefik (`/_internal/traefik/tls`), carregando os PEMs inline em memória sem gravar
+ * arquivos dinâmicos YAML em disco.
+ */
+export async function buildTraefikDynamicTlsPayload(): Promise<{
+  tls?: { certificates: Array<{ certFile: string; keyFile: string }> };
+}> {
+  const certsRootDir = path.join(ROOT_DIR, "data", "certs");
+  if (!fs.existsSync(certsRootDir)) {
+    return {};
+  }
+
+  let realCertsRoot: string;
+  try {
+    realCertsRoot = await fsp.realpath(certsRootDir);
+  } catch {
+    return {};
+  }
+
+  const db = getDb();
+  const certificates: Array<{ certFile: string; keyFile: string }> = [];
+
+  for (const { value } of db.getRange({})) {
+    if (!value || !Array.isArray(value.certificates)) continue;
+    for (const cert of value.certificates) {
+      if (cert.type !== "self-signed" || cert.status !== "active") continue;
+      if (!cert.certPath || !cert.keyPath) continue;
+      const [certPem, keyPem] = await Promise.all([
+        readSafeCertPemFile(cert.certPath, realCertsRoot),
+        readSafeCertPemFile(cert.keyPath, realCertsRoot),
+      ]);
+      if (certPem && keyPem) {
+        certificates.push({ certFile: certPem, keyFile: keyPem });
+      }
+    }
+  }
+
+  if (certificates.length === 0) {
+    return {};
+  }
+  return { tls: { certificates } };
+}
+
+/**
  * Remove eventual arquivo YAML dinâmico legado do serviço, pois o roteamento
- * Traefik utiliza exclusivamente labels Docker apontando para o mesmo service.
+ * Traefik utiliza exclusivamente labels Docker (e certificados via HTTP Provider interno).
  */
 async function removeLegacyTraefikYaml(serviceId: string): Promise<void> {
   await fsp.rm(traefikFilePath(serviceId), { force: true }).catch(() => {});
@@ -1754,6 +1825,9 @@ export async function deleteAppService(
     docker.getContainer(ideServerContainer).remove({ force: true }).catch(() => {}),
   ]);
 
+  const serviceCertsDir = path.join(ROOT_DIR, "data", "certs", workspace.id, serviceId);
+  await fsp.rm(serviceCertsDir, { recursive: true, force: true }).catch(() => {});
+
   await fsp.rm(traefikFilePath(record.id), { force: true }).catch(() => {});
 
   if (record.workDir && path.basename(record.workDir) === serviceId) {
@@ -2150,7 +2224,7 @@ export async function createAppServiceCertificate(
       status: "active",
       createdAt: now,
       expiresAt: now + days * 86400 * 1000,
-      note: `Autoassinado (${days} dias) — registrado na configuração TLS dinâmica do Traefik.`,
+      note: `Autoassinado (${days} dias) — servido ao Traefik via HTTP Provider interno (sem arquivos dinâmicos).`,
     };
   } else {
     // Let's Encrypt via Traefik ACME certResolver ("letsencrypt")
@@ -2188,6 +2262,10 @@ export async function createAppServiceCertificate(
 
   await db.put(key, updated);
   await removeLegacyTraefikYaml(updated.id);
+
+  if (input.type === "self-signed") {
+    await ensureTraefikHttpTlsProviderEnabled().catch(() => {});
+  }
 
   return cert;
 }

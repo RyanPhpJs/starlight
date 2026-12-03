@@ -32,6 +32,7 @@ STARLIGHT_MIGRATE_DOCKER="${STARLIGHT_MIGRATE_DOCKER:-0}"
 STARLIGHT_UID=""
 STARLIGHT_HOME=""
 DOCKER_SOCK=""
+TRAEFIK_TLS_TOKEN=""
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -584,18 +585,24 @@ configure_panel_files() {
     log_info "Criando ${conf_path} inicial (primeira execução abrirá /setup)..."
     local session_secret
     session_secret="$(openssl rand -hex 48)"
+    TRAEFIK_TLS_TOKEN="$(openssl rand -hex 32)"
     cat > "$conf_path" <<EOF
 {
   "PANEL_PORT": ${PANEL_PORT},
   "SSL_KEY": "conf/ssl/key.pem",
   "SSL_CERT": "conf/ssl/cert.pem",
-  "PANEL_SESSION_SECRET": "${session_secret}"
+  "PANEL_SESSION_SECRET": "${session_secret}",
+  "TRAEFIK_TLS_TOKEN": "${TRAEFIK_TLS_TOKEN}"
 }
 EOF
     chmod 600 "$conf_path"
     log_ok "Configuração inicial criada em ${conf_path}."
   else
     log_ok "${conf_path} já existe — preservando credenciais e configurações atuais."
+    TRAEFIK_TLS_TOKEN="$(sed -n 's/.*"TRAEFIK_TLS_TOKEN"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$conf_path" | head -n 1 || true)"
+    if [[ -z "$TRAEFIK_TLS_TOKEN" ]]; then
+      TRAEFIK_TLS_TOKEN="$(openssl rand -hex 32)"
+    fi
   fi
 
   # Transfere propriedade para o usuário rootless (no host: starlight; dentro do container: root)
@@ -621,8 +628,11 @@ setup_traefik() {
   local traefik_args=(
     --providers.docker=true
     --providers.docker.exposedbydefault=false
-    --providers.file.directory=/etc/traefik/dynamic
-    --providers.file.watch=true
+    --providers.http=true
+    "--providers.http.endpoint=https://${CONTAINER_NAME}:${PANEL_PORT}/_internal/traefik/tls"
+    "--providers.http.headers.X-Starlight-Traefik-Token=${TRAEFIK_TLS_TOKEN}"
+    --providers.http.pollinterval=5s
+    --providers.http.tls.insecureskipverify=true
     --entrypoints.web.address=:80
     --entrypoints.websecure.address=:443
   )
@@ -643,17 +653,17 @@ setup_traefik() {
     --cap-add=NET_BIND_SERVICE \
     --security-opt=no-new-privileges:true \
     -v "${DOCKER_SOCK}:/var/run/docker.sock:ro" \
-    -v "${PANEL_DIR}/conf/traefik/dynamic:/etc/traefik/dynamic:ro" \
     -v "${PANEL_DIR}/conf/traefik/plugins-local:/plugins-local:ro" \
     traefik:v3 \
     "${traefik_args[@]}" >/dev/null
 
-  # Reconecta o Traefik às redes de workspaces existentes (ws_*)
+  # Conecta o Traefik à rede interna do painel (para o HTTP Provider TLS) e às redes de workspaces existentes (ws_*)
+  rdocker network connect "$INTERNAL_NETWORK" "$TRAEFIK_CONTAINER" >/dev/null 2>&1 || true
   for ws_net in $(rdocker network ls --format '{{.Name}}' | grep '^ws_' || true); do
     rdocker network connect "$ws_net" "$TRAEFIK_CONTAINER" >/dev/null 2>&1 || true
   done
 
-  log_ok "Traefik iniciado em Docker Rootless (portas 80/443, sem privilégios extras, plugin local montado)."
+  log_ok "Traefik iniciado em Docker Rootless (portas 80/443, 100% Docker labels + HTTP Provider TLS interno, sem arquivos dinâmicos)."
 }
 
 # 8. Construir imagens Docker customizadas "starlight" e "starlight-ide" (Node 24.22.1)
@@ -694,6 +704,8 @@ start_panel_container() {
     -e "NODE_ENV=production"
     -e "DOCKER_SOCKET=${DOCKER_SOCK}"
     -e "STARLIGHT_PANEL_NETWORK=${INTERNAL_NETWORK}"
+    -e "STARLIGHT_PANEL_CONTAINER=${CONTAINER_NAME}"
+    -e "TRAEFIK_TLS_TOKEN=${TRAEFIK_TLS_TOKEN}"
     -e "STARLIGHT_DATA_DIR=${USER_DATA_DIR}"
     -e "WORKSPACE_DIR=${USER_DATA_DIR}/workspaces"
     -e "STARLIGHT_BACKUPS_DIR=${USER_DATA_DIR}/backups"
