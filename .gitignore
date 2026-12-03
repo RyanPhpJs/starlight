@@ -32,6 +32,8 @@ data/certs/*
 !data/certs/.CLEAN.txt
 data/ide-sockets/*
 !data/ide-sockets/.CLEAN.txt
+data/git-staging/*
+!data/git-staging/.CLEAN.txt
 
 # Assets compilados do frontend e da IDE (gerados no build / Dockerfile)
 public/assets/*

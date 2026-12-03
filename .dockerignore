@@ -28,6 +28,8 @@ data/certs/*
 !data/certs/.CLEAN.txt
 data/ide-sockets/*
 !data/ide-sockets/.CLEAN.txt
+data/git-staging/*
+!data/git-staging/.CLEAN.txt
 public/assets/*
 !public/assets/.CLEAN.txt
 public/ide-assets/*

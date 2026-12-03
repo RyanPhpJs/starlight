@@ -1,0 +1,1 @@
+Keep directory tracked in git (ephemeral Panel-owned bare staging repos for Git operations).

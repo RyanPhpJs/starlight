@@ -532,7 +532,8 @@ sync_panel_repository() {
     "${PANEL_DIR}/data/lsp" \
     "${PANEL_DIR}/data/ide-themes" \
     "${PANEL_DIR}/data/ide-sockets" \
-    "${PANEL_DIR}/data/certs"
+    "${PANEL_DIR}/data/certs" \
+    "${PANEL_DIR}/data/git-staging"
 
   log_ok "Código do painel pronto em ${PANEL_DIR}."
 }

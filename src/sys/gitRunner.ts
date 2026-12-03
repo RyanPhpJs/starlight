@@ -1,8 +1,10 @@
 import { RouteError } from "@app/router";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { ROOT_DIR } from "./config";
 import {
   DEFAULT_GIT_ALLOWED_HOST,
   getGlobalGitSettingsRaw,
@@ -16,16 +18,22 @@ const GIT_CONTAINER_MEMORY_BYTES = 256 * 1024 * 1024; // 256 MB
 const GIT_CONTAINER_PIDS_LIMIT = 64;
 const DEFAULT_GIT_TIMEOUT_MS = 45_000;
 const FALLBACK_GIT_IMAGE = "alpine/git:latest";
+export const GIT_STAGING_ROOT_DIR = path.join(ROOT_DIR, "data", "git-staging");
 
 /**
  * Diretivas -c passadas na linha de comando do git ANTES do subcomando.
  * Em Git, opções `-c` têm precedência sobre `.git/config`, neutralizando
  * vetores de execução de comando como `core.fsmonitor`, `core.hooksPath`,
- * `core.sshCommand`, `credential.helper`, `protocol.ext` e `protocol.file`.
+ * `core.sshCommand`, `credential.helper`, `protocol.ext`, `protocol.file`,
+ * `http.curlOptResolve` e recursão de submódulos.
  */
 export const HARDENED_GIT_CONFIG_ARGS: readonly string[] = [
   "-c",
   "safe.directory=/repo",
+  "-c",
+  "safe.directory=/bare",
+  "-c",
+  "safe.directory=/bare/repo.git",
   "-c",
   "core.fsmonitor=false",
   "-c",
@@ -49,6 +57,12 @@ export const HARDENED_GIT_CONFIG_ARGS: readonly string[] = [
   "-c",
   "protocol.file.allow=never",
   "-c",
+  "submodule.recurse=false",
+  "-c",
+  "fetch.recurseSubmodules=no",
+  "-c",
+  "push.recurseSubmodules=no",
+  "-c",
   "http.proxy=",
   "-c",
   "http.sslVerify=true",
@@ -58,6 +72,8 @@ export const HARDENED_GIT_CONFIG_ARGS: readonly string[] = [
   "http.sslCAPath=",
   "-c",
   "http.followRedirects=false",
+  "-c",
+  "http.curlOptResolve=",
   "-c",
   "remote.origin.proxy=",
 ];
@@ -161,18 +177,23 @@ export function normalizeComparableRemoteUrl(rawUrl: string | undefined): string
   }
 }
 
-export function buildScopedGitAuthArgs(options: {
+export function buildScopedGitAuthConfig(options: {
   targetRemoteUrl: string;
   expectedSavedRemoteUrl?: string;
   globalGit?: GlobalGitSettings;
-}): { args: string[]; secretsToRedact: string[]; allowedHost: string } {
+}): {
+  envVars: string[];
+  args: string[];
+  secretsToRedact: string[];
+  allowedHost: string;
+} {
   const globalGit = options.globalGit || getGlobalGitSettingsRaw();
   const allowedHost =
     normalizeGitAllowedHost(globalGit.allowedHost || DEFAULT_GIT_ALLOWED_HOST) ||
     DEFAULT_GIT_ALLOWED_HOST;
 
   if (!globalGit.accessToken) {
-    return { args: [], secretsToRedact: [], allowedHost };
+    return { envVars: [], args: [], secretsToRedact: [], allowedHost };
   }
 
   const targetUrl = (options.targetRemoteUrl || "").trim();
@@ -225,25 +246,42 @@ export function buildScopedGitAuthArgs(options: {
   const basic = Buffer.from(`${authUser}:${globalGit.accessToken}`, "utf8").toString("base64");
   const scopedOrigin = `https://${allowedHost}/`;
 
+  // Passa o token via GIT_CONFIG_COUNT/KEY/VALUE (variáveis de ambiente no container bare isolado),
+  // nunca na linha de comando (/proc/*/cmdline) e nunca montando o workDir do app!
+  const entries: Array<[string, string]> = [
+    [`http.${scopedOrigin}.proxy`, ""],
+    [`http.${scopedOrigin}.sslVerify`, "true"],
+    [`http.${scopedOrigin}.sslCAInfo`, ""],
+    [`http.${scopedOrigin}.sslCAPath`, ""],
+    [`http.${scopedOrigin}.followRedirects`, "false"],
+    [`http.${scopedOrigin}.curlOptResolve`, ""],
+    [`http.${scopedOrigin}.extraHeader`, `AUTHORIZATION: Basic ${basic}`],
+  ];
+
+  const envVars: string[] = [`GIT_CONFIG_COUNT=${entries.length}`];
+  entries.forEach(([k, v], idx) => {
+    envVars.push(`GIT_CONFIG_KEY_${idx}=${k}`);
+    envVars.push(`GIT_CONFIG_VALUE_${idx}=${v}`);
+  });
+
   return {
-    // Escopo estrito por URL no Git: o header só é anexado para https://<allowedHost>/...
-    // e reforça proxy vazio + sslVerify=true também no escopo da URL.
-    args: [
-      "-c",
-      `http.${scopedOrigin}.proxy=`,
-      "-c",
-      `http.${scopedOrigin}.sslVerify=true`,
-      "-c",
-      `http.${scopedOrigin}.sslCAInfo=`,
-      "-c",
-      `http.${scopedOrigin}.sslCAPath=`,
-      "-c",
-      `http.${scopedOrigin}.followRedirects=false`,
-      "-c",
-      `http.${scopedOrigin}.extraHeader=AUTHORIZATION: Basic ${basic}`,
-    ],
+    envVars,
+    args: entries.flatMap(([k, v]) => ["-c", `${k}=${v}`]),
     secretsToRedact: [globalGit.accessToken, basic],
     allowedHost,
+  };
+}
+
+export function buildScopedGitAuthArgs(options: {
+  targetRemoteUrl: string;
+  expectedSavedRemoteUrl?: string;
+  globalGit?: GlobalGitSettings;
+}): { args: string[]; secretsToRedact: string[]; allowedHost: string } {
+  const cfg = buildScopedGitAuthConfig(options);
+  return {
+    args: cfg.args,
+    secretsToRedact: cfg.secretsToRedact,
+    allowedHost: cfg.allowedHost,
   };
 }
 
@@ -290,13 +328,14 @@ export function inspectDangerousGitConfigEntries(rawNullConfig: string): string[
       continue;
     }
 
-    // 3. CAs/chaves/backends TLS customizados (MITM com CA injetada no repo)
+    // 3. CAs/chaves/backends TLS/DNS customizados (MITM com CA ou curlOptResolve injetados)
     if (
       /^http(?:\..+)?\.sslcainfo$/.test(key) ||
       /^http(?:\..+)?\.sslcapath$/.test(key) ||
       /^http(?:\..+)?\.pinnedpubkey$/.test(key) ||
       /^http(?:\..+)?\.sslbackend$/.test(key) ||
-      /^http(?:\..+)?\.extraheader$/.test(key)
+      /^http(?:\..+)?\.extraheader$/.test(key) ||
+      /^http(?:\..+)?\.curloptresolve$/.test(key)
     ) {
       if (rawVal !== "") {
         violations.push(`${rawKey}`);
@@ -488,11 +527,14 @@ interface ContainerExecResult {
 }
 
 async function execInIsolatedGitContainer(options: {
-  workDir: string;
+  workDir?: string;
+  binds?: string[];
+  workingDir?: string;
+  user?: string;
   entrypoint: string[];
   cmd: string[];
   allowNetwork: boolean;
-  readOnly: boolean;
+  readOnly?: boolean;
   extraEnv?: string[];
   timeoutMs?: number;
   secretsToRedact?: string[];
@@ -501,7 +543,19 @@ async function execInIsolatedGitContainer(options: {
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
   const secrets = options.secretsToRedact || [];
   const runName = `starlight_git_${crypto.randomBytes(6).toString("hex")}`;
-  const containerUser = resolveContainerUser(options.workDir, options.readOnly);
+  const containerUser =
+    options.user !== undefined
+      ? options.user || undefined
+      : options.workDir
+        ? resolveContainerUser(options.workDir, Boolean(options.readOnly))
+        : undefined;
+
+  const binds =
+    options.binds && options.binds.length > 0
+      ? options.binds
+      : options.workDir
+        ? [`${options.workDir}:/repo${options.readOnly ? ":ro" : ""}`]
+        : [];
 
   const env = [
     "GIT_TERMINAL_PROMPT=0",
@@ -529,7 +583,7 @@ async function execInIsolatedGitContainer(options: {
     Image: image,
     Entrypoint: options.entrypoint,
     Cmd: options.cmd,
-    WorkingDir: "/repo",
+    WorkingDir: options.workingDir || "/repo",
     ...(containerUser ? { User: containerUser } : {}),
     Env: env,
     AttachStdout: true,
@@ -551,7 +605,7 @@ async function execInIsolatedGitContainer(options: {
       PidsLimit: GIT_CONTAINER_PIDS_LIMIT,
       Init: true,
       AutoRemove: false,
-      Binds: [`${options.workDir}:/repo${options.readOnly ? ":ro" : ""}`],
+      Binds: binds,
     },
   });
 
@@ -632,6 +686,54 @@ async function execInIsolatedGitContainer(options: {
   }
 }
 
+function throwGitResultError(res: ContainerExecResult, fallbackMsg: string): never {
+  const msg = [res.stderr, res.stdout]
+    .filter((s) => typeof s === "string" && s.trim().length > 0)
+    .join("\n")
+    .trim();
+  throw new RouteError(400, msg || fallbackMsg);
+}
+
+/**
+ * Cria um diretório temporário de staging (gerenciado exclusivamente pelo painel em
+ * `data/git-staging/<id>`) para armazenar um repositório bare limpo durante operações
+ * de rede. O diretório é sempre removido no `finally`.
+ */
+async function withTempBareStagingDir<T>(
+  workDir: string,
+  fn: (stagingDir: string, bareRepoHostPath: string) => Promise<T>
+): Promise<T> {
+  await fsp.mkdir(GIT_STAGING_ROOT_DIR, { recursive: true, mode: 0o755 });
+  const stagingDir = path.join(
+    GIT_STAGING_ROOT_DIR,
+    `stage_${Date.now()}_${crypto.randomBytes(8).toString("hex")}`
+  );
+  const bareRepoHostPath = path.join(stagingDir, "repo.git");
+  await fsp.mkdir(stagingDir, { recursive: true, mode: 0o777 });
+  await fsp.chmod(stagingDir, 0o777).catch(() => {});
+
+  // Alinha dono ao workDir quando aplicável (para containers rodando como UID não-root)
+  try {
+    const st = await fsp.stat(workDir);
+    if (st.uid !== 0) {
+      await fsp.chown(stagingDir, st.uid, st.gid).catch(() => {});
+    }
+  } catch {
+    // ignora
+  }
+
+  try {
+    return await fn(stagingDir, bareRepoHostPath);
+  } finally {
+    await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Executa um comando Git isolado localmente sobre `workDir` (sem rede e sem token).
+ * Operações de rede com credenciais DEVEM usar `runStagedGitClone`, `runStagedGitFetch`,
+ * `runStagedGitPull` ou `runStagedGitPush` (arquitetura bare temporário em 2 fases).
+ */
 export async function runIsolatedGit(options: {
   workDir: string;
   args: string[];
@@ -643,20 +745,14 @@ export async function runIsolatedGit(options: {
   secretsToRedact?: string[];
   timeoutMs?: number;
 }): Promise<{ stdout: string; stderr: string }> {
-  // Antes de injetar qualquer credencial/token em operação com rede, audita .git/config
-  // em um container isolado sem rede para bloquear http.proxy, sslVerify=false, insteadOf, pushurl etc.
   if (options.authArgs && options.authArgs.length > 0) {
-    await assertGitConfigSafeForAuth(options.workDir, {
-      allowedHost: options.allowedHost,
-      expectedRemoteUrl: options.expectedRemoteUrl,
-    });
+    throw new RouteError(
+      500,
+      "Operações Git autenticadas não podem executar diretamente sobre o workDir do serviço. Utilize o fluxo bare temporário em 2 fases."
+    );
   }
 
-  const fullCmd = [
-    ...HARDENED_GIT_CONFIG_ARGS,
-    ...(options.authArgs || []),
-    ...options.args,
-  ];
+  const fullCmd = [...HARDENED_GIT_CONFIG_ARGS, ...options.args];
 
   const res = await execInIsolatedGitContainer({
     workDir: options.workDir,
@@ -669,14 +765,529 @@ export async function runIsolatedGit(options: {
   });
 
   if (res.exitCode !== 0) {
-    const msg = [res.stderr, res.stdout]
-      .filter((s) => typeof s === "string" && s.trim().length > 0)
-      .join("\n")
-      .trim();
-    throw new RouteError(400, msg || "Erro ao executar comando git.");
+    throwGitResultError(res, "Erro ao executar comando git.");
   }
 
   return { stdout: res.stdout, stderr: res.stderr };
+}
+
+/**
+ * CLONE seguro em 2 fases via repositório bare temporário:
+ * - Fase 1 (COM rede e token opcional via env): monta APENAS `/bare` (nunca monta `workDir`).
+ *   Faz `git clone --bare --recurse-submodules=no` no bare controlado pelo painel.
+ * - Fase 2 (SEM rede e SEM token): monta `workDir:/repo` e `/bare:ro`, faz checkout local
+ *   com `--recurse-submodules=no` e restaura a URL de `origin`.
+ */
+export async function runStagedGitClone(options: {
+  workDir: string;
+  remoteUrl: string;
+  branch?: string;
+  sendToken: boolean;
+  globalGit?: GlobalGitSettings;
+  timeoutMs?: number;
+}): Promise<{ stdout: string; stderr: string }> {
+  const url = validateSafeGitRemoteUrl(options.remoteUrl);
+  const auth = options.sendToken
+    ? buildScopedGitAuthConfig({
+        targetRemoteUrl: url,
+        globalGit: options.globalGit,
+      })
+    : { envVars: [], args: [], secretsToRedact: [], allowedHost: "" };
+
+  return withTempBareStagingDir(options.workDir, async (stagingDir, bareRepoHostPath) => {
+    // Fase 1: Rede + Token (via env) APENAS sobre o bare limpo — workDir NÃO é montado!
+    const cloneBareCmd = [...HARDENED_GIT_CONFIG_ARGS, "clone", "--bare", "--recurse-submodules=no"];
+    if (options.branch) {
+      cloneBareCmd.push("-b", options.branch);
+    }
+    cloneBareCmd.push("--", url, "/bare/repo.git");
+
+    const stage1 = await execInIsolatedGitContainer({
+      binds: [`${stagingDir}:/bare`],
+      workingDir: "/bare",
+      user: resolveContainerUser(options.workDir, false) || "",
+      entrypoint: ["git"],
+      cmd: cloneBareCmd,
+      allowNetwork: true,
+      readOnly: false,
+      extraEnv: auth.envVars,
+      secretsToRedact: auth.secretsToRedact,
+      timeoutMs: options.timeoutMs,
+    });
+    if (stage1.exitCode !== 0) {
+      throwGitResultError(stage1, "Falha ao clonar repositório remoto.");
+    }
+
+    // Fase 2: Checkout local SEM rede e SEM token!
+    const localCloneCmd = [
+      ...HARDENED_GIT_CONFIG_ARGS,
+      "-c",
+      "protocol.file.allow=always",
+      "clone",
+      "--recurse-submodules=no",
+    ];
+    if (options.branch) {
+      localCloneCmd.push("-b", options.branch);
+    }
+    localCloneCmd.push("--", "/bare", ".");
+
+    const stage2 = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      binds: [`${options.workDir}:/repo`, `${bareRepoHostPath}:/bare:ro`],
+      workingDir: "/repo",
+      entrypoint: ["git"],
+      cmd: localCloneCmd,
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: options.timeoutMs,
+    });
+    if (stage2.exitCode !== 0) {
+      throwGitResultError(stage2, "Falha ao materializar checkout local do repositório.");
+    }
+
+    // Restaura a URL real de origin no repositório local (sem rede e sem token)
+    const setUrlRes = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      entrypoint: ["git"],
+      cmd: [...HARDENED_GIT_CONFIG_ARGS, "remote", "set-url", "origin", "--", url],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: 15_000,
+    });
+    if (setUrlRes.exitCode !== 0) {
+      throwGitResultError(setUrlRes, "Falha ao configurar remote origin após clone.");
+    }
+
+    return {
+      stdout: [stage1.stdout, stage2.stdout].filter(Boolean).join("\n"),
+      stderr: [stage1.stderr, stage2.stderr].filter(Boolean).join("\n"),
+    };
+  });
+}
+
+async function stageBareFetchIntoWorkDir(options: {
+  workDir: string;
+  remoteUrl: string;
+  expectedSavedRemoteUrl?: string;
+  sendToken: boolean;
+  globalGit?: GlobalGitSettings;
+  timeoutMs?: number;
+}): Promise<{ stdout: string; stderr: string }> {
+  const url = validateSafeGitRemoteUrl(options.remoteUrl);
+  const auth = options.sendToken
+    ? buildScopedGitAuthConfig({
+        targetRemoteUrl: url,
+        expectedSavedRemoteUrl: options.expectedSavedRemoteUrl,
+        globalGit: options.globalGit,
+      })
+    : { envVars: [], args: [], secretsToRedact: [], allowedHost: "" };
+
+  return withTempBareStagingDir(options.workDir, async (stagingDir, bareRepoHostPath) => {
+    const repoUser = resolveContainerUser(options.workDir, false) || "";
+
+    // Fase 1 (SEM rede, SEM token): cria bare limpo do painel e importa objetos/refs existentes
+    // do app apenas para otimizar delta (sem nunca copiar .git/config, hooks ou filtros!)
+    const initRes = await execInIsolatedGitContainer({
+      binds: [`${stagingDir}:/bare`],
+      workingDir: "/bare",
+      user: repoUser,
+      entrypoint: ["git"],
+      cmd: [...HARDENED_GIT_CONFIG_ARGS, "init", "--bare", "/bare/repo.git"],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: 15_000,
+    });
+    if (initRes.exitCode !== 0) {
+      throwGitResultError(initRes, "Falha ao inicializar repositório bare temporário.");
+    }
+
+    // Seed best-effort de objetos locais no bare limpo (ignora se repo ainda estiver vazio)
+    await execInIsolatedGitContainer({
+      binds: [`${options.workDir}:/repo:ro`, `${bareRepoHostPath}:/bare`],
+      workingDir: "/bare",
+      user: repoUser,
+      entrypoint: ["git"],
+      cmd: [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        "-c",
+        "protocol.file.allow=always",
+        "--git-dir=/bare",
+        "fetch",
+        "--recurse-submodules=no",
+        "--no-tags",
+        "--",
+        "/repo",
+        "+refs/heads/*:refs/seed/heads/*",
+        "+refs/remotes/origin/*:refs/seed/origin/*",
+      ],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: 25_000,
+    }).catch(() => {});
+
+    // Fase 2 (COM rede + token via env): monta EXCLUSIVAMENTE o bare limpo do painel!
+    // O workDir do app NÃO é montado — imune a http.curlOptResolve, proxy, sslVerify, smudge, etc.
+    const stage2 = await execInIsolatedGitContainer({
+      binds: [`${bareRepoHostPath}:/bare`],
+      workingDir: "/bare",
+      user: repoUser,
+      entrypoint: ["git"],
+      cmd: [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        "--git-dir=/bare",
+        "fetch",
+        "--prune",
+        "--recurse-submodules=no",
+        "--",
+        url,
+        "+refs/heads/*:refs/upstream/*",
+        "+refs/tags/*:refs/tags/*",
+      ],
+      allowNetwork: true,
+      readOnly: false,
+      extraEnv: auth.envVars,
+      secretsToRedact: auth.secretsToRedact,
+      timeoutMs: options.timeoutMs,
+    });
+    if (stage2.exitCode !== 0) {
+      throwGitResultError(stage2, "Falha ao executar fetch no repositório remoto.");
+    }
+
+    // Fase 3 (SEM rede, SEM token): transfere apenas objetos e referências para o workDir
+    const stage3 = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      binds: [`${options.workDir}:/repo`, `${bareRepoHostPath}:/bare:ro`],
+      workingDir: "/repo",
+      entrypoint: ["git"],
+      cmd: [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        "-c",
+        "protocol.file.allow=always",
+        "fetch",
+        "--prune",
+        "--recurse-submodules=no",
+        "--",
+        "/bare",
+        "+refs/upstream/*:refs/remotes/origin/*",
+        "+refs/tags/*:refs/tags/*",
+      ],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: options.timeoutMs,
+    });
+    if (stage3.exitCode !== 0) {
+      throwGitResultError(stage3, "Falha ao sincronizar referências remotas para a pasta do app.");
+    }
+
+    return {
+      stdout: [stage2.stdout, stage3.stdout].filter(Boolean).join("\n"),
+      stderr: [stage2.stderr, stage3.stderr].filter(Boolean).join("\n"),
+    };
+  });
+}
+
+/**
+ * FETCH seguro em 2 fases via repositório bare temporário.
+ */
+export async function runStagedGitFetch(options: {
+  workDir: string;
+  remoteUrl: string;
+  expectedSavedRemoteUrl?: string;
+  sendToken: boolean;
+  globalGit?: GlobalGitSettings;
+  timeoutMs?: number;
+}): Promise<{ stdout: string; stderr: string }> {
+  return stageBareFetchIntoWorkDir(options);
+}
+
+/**
+ * PULL seguro em 2 fases via repositório bare temporário:
+ * 1. Baixa objetos e referências via bare temporário (token nunca vê `workDir`).
+ * 2. Faz merge/checkout no `workDir` SEM rede e SEM token (mesmo que exista `filter.*.smudge`,
+ *    não há nenhum token no processo pai, no ambiente ou na linha de comando).
+ */
+export async function runStagedGitPull(options: {
+  workDir: string;
+  remoteUrl: string;
+  expectedSavedRemoteUrl?: string;
+  branch?: string;
+  sendToken: boolean;
+  globalGit?: GlobalGitSettings;
+  timeoutMs?: number;
+}): Promise<{ stdout: string; stderr: string }> {
+  const fetchRes = await stageBareFetchIntoWorkDir(options);
+
+  // Fase 4 (SEM rede, SEM token): resolve branch alvo e executa checkout/merge local
+  let targetBranch = (options.branch || "").trim();
+  if (!targetBranch) {
+    const symRef = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      entrypoint: ["git"],
+      cmd: [...HARDENED_GIT_CONFIG_ARGS, "symbolic-ref", "--short", "HEAD"],
+      allowNetwork: false,
+      readOnly: true,
+      timeoutMs: 10_000,
+    });
+    if (symRef.exitCode === 0 && symRef.stdout.trim()) {
+      targetBranch = symRef.stdout.trim();
+    }
+  }
+
+  // Verifica se a referência remota existe; se não, tenta descobrir a branch disponível em origin
+  const refExists = async (br: string): Promise<boolean> => {
+    if (!br) return false;
+    const chk = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      entrypoint: ["git"],
+      cmd: [...HARDENED_GIT_CONFIG_ARGS, "show-ref", "--verify", "--quiet", `refs/remotes/origin/${br}`],
+      allowNetwork: false,
+      readOnly: true,
+      timeoutMs: 10_000,
+    });
+    return chk.exitCode === 0;
+  };
+
+  if (!(await refExists(targetBranch))) {
+    if (options.branch && options.branch.trim()) {
+      throw new RouteError(
+        400,
+        `Branch remota "origin/${options.branch.trim()}" não encontrada no repositório.`
+      );
+    }
+    const listRefs = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      entrypoint: ["git"],
+      cmd: [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        "for-each-ref",
+        "--format=%(refname:lstrip=3)",
+        "refs/remotes/origin",
+      ],
+      allowNetwork: false,
+      readOnly: true,
+      timeoutMs: 10_000,
+    });
+    const remoteBranches = listRefs.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s && s !== "HEAD");
+    if (remoteBranches.includes("main")) targetBranch = "main";
+    else if (remoteBranches.includes("master")) targetBranch = "master";
+    else if (remoteBranches.length > 0) targetBranch = remoteBranches[0];
+    else {
+      throw new RouteError(400, "O repositório remoto não possui branches para pull.");
+    }
+  }
+
+  const headCheck = await execInIsolatedGitContainer({
+    workDir: options.workDir,
+    entrypoint: ["git"],
+    cmd: [...HARDENED_GIT_CONFIG_ARGS, "rev-parse", "--verify", "HEAD"],
+    allowNetwork: false,
+    readOnly: true,
+    timeoutMs: 10_000,
+  });
+
+  const remoteRef = `refs/remotes/origin/${targetBranch}`;
+  let integrateRes: ContainerExecResult;
+  if (headCheck.exitCode !== 0) {
+    // HEAD ainda sem commits (ex.: init + setRemote + pull): faz checkout inicial sem token/rede
+    integrateRes = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      entrypoint: ["git"],
+      cmd: [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        "checkout",
+        "--no-recurse-submodules",
+        "-B",
+        targetBranch,
+        "--track",
+        remoteRef,
+      ],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: options.timeoutMs,
+    });
+  } else {
+    // Merge local SEM token e SEM rede (mesmo que filtros smudge existam, não há token para vazar!)
+    integrateRes = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      entrypoint: ["git"],
+      cmd: [...HARDENED_GIT_CONFIG_ARGS, "merge", "--no-edit", remoteRef],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: options.timeoutMs,
+    });
+  }
+
+  if (integrateRes.exitCode !== 0) {
+    throwGitResultError(integrateRes, "Falha ao aplicar alterações do pull no workdir.");
+  }
+
+  return {
+    stdout: [fetchRes.stdout, integrateRes.stdout].filter(Boolean).join("\n"),
+    stderr: [fetchRes.stderr, integrateRes.stderr].filter(Boolean).join("\n"),
+  };
+}
+
+/**
+ * PUSH seguro em 2 fases via repositório bare temporário:
+ * - Fase 1 (SEM rede, SEM token): envia apenas objetos e referência da branch alvo do `workDir`
+ *   para o repositório bare limpo criado pelo painel.
+ * - Fase 2 (COM rede + token via env): monta EXCLUSIVAMENTE `/bare` (sem `workDir`) e envia ao remoto
+ *   com `--recurse-submodules=no`.
+ * - Fase 3 (SEM rede, SEM token): atualiza `refs/remotes/origin/<branch>` local.
+ */
+export async function runStagedGitPush(options: {
+  workDir: string;
+  remoteUrl: string;
+  expectedSavedRemoteUrl?: string;
+  branch?: string;
+  sendToken: boolean;
+  globalGit?: GlobalGitSettings;
+  timeoutMs?: number;
+}): Promise<{ stdout: string; stderr: string }> {
+  const url = validateSafeGitRemoteUrl(options.remoteUrl);
+  const auth = options.sendToken
+    ? buildScopedGitAuthConfig({
+        targetRemoteUrl: url,
+        expectedSavedRemoteUrl: options.expectedSavedRemoteUrl,
+        globalGit: options.globalGit,
+      })
+    : { envVars: [], args: [], secretsToRedact: [], allowedHost: "" };
+
+  let targetBranch = (options.branch || "").trim();
+  if (!targetBranch) {
+    const symRef = await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      entrypoint: ["git"],
+      cmd: [...HARDENED_GIT_CONFIG_ARGS, "symbolic-ref", "--short", "HEAD"],
+      allowNetwork: false,
+      readOnly: true,
+      timeoutMs: 10_000,
+    });
+    if (symRef.exitCode === 0 && symRef.stdout.trim()) {
+      targetBranch = symRef.stdout.trim();
+    } else {
+      throw new RouteError(
+        400,
+        "Não foi possível identificar a branch atual (HEAD destacado). Informe a branch para push."
+      );
+    }
+  }
+
+  return withTempBareStagingDir(options.workDir, async (stagingDir, bareRepoHostPath) => {
+    const repoUser = resolveContainerUser(options.workDir, false) || "";
+
+    // Fase 1 (SEM rede, SEM token): inicializa bare limpo e transfere apenas objetos + ref da branch
+    const initRes = await execInIsolatedGitContainer({
+      binds: [`${stagingDir}:/bare`],
+      workingDir: "/bare",
+      user: repoUser,
+      entrypoint: ["git"],
+      cmd: [...HARDENED_GIT_CONFIG_ARGS, "init", "--bare", "/bare/repo.git"],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: 15_000,
+    });
+    if (initRes.exitCode !== 0) {
+      throwGitResultError(initRes, "Falha ao inicializar repositório bare temporário para push.");
+    }
+
+    const stage1 = await execInIsolatedGitContainer({
+      binds: [`${options.workDir}:/repo:ro`, `${bareRepoHostPath}:/bare`],
+      workingDir: "/repo",
+      user: repoUser,
+      entrypoint: ["git"],
+      cmd: [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        "-c",
+        "protocol.file.allow=always",
+        "push",
+        "--recurse-submodules=no",
+        "--",
+        "/bare",
+        `refs/heads/${targetBranch}:refs/heads/${targetBranch}`,
+      ],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: options.timeoutMs,
+    });
+    if (stage1.exitCode !== 0) {
+      throwGitResultError(
+        stage1,
+        `Falha ao preparar objetos da branch "${targetBranch}" para envio.`
+      );
+    }
+
+    // Fase 2 (COM rede + token via env): monta APENAS `/bare` — `workDir` NÃO existe no container!
+    const stage2 = await execInIsolatedGitContainer({
+      binds: [`${bareRepoHostPath}:/bare`],
+      workingDir: "/bare",
+      user: repoUser,
+      entrypoint: ["git"],
+      cmd: [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        "--git-dir=/bare",
+        "push",
+        "--recurse-submodules=no",
+        "--",
+        url,
+        `refs/heads/${targetBranch}:refs/heads/${targetBranch}`,
+      ],
+      allowNetwork: true,
+      readOnly: false,
+      extraEnv: auth.envVars,
+      secretsToRedact: auth.secretsToRedact,
+      timeoutMs: options.timeoutMs,
+    });
+    if (stage2.exitCode !== 0) {
+      throwGitResultError(stage2, "Falha ao enviar commits ao repositório remoto.");
+    }
+
+    // Fase 3 (SEM rede, SEM token): atualiza referência remota local refs/remotes/origin/<branch>
+    await execInIsolatedGitContainer({
+      workDir: options.workDir,
+      binds: [`${options.workDir}:/repo`, `${bareRepoHostPath}:/bare:ro`],
+      workingDir: "/repo",
+      entrypoint: ["git"],
+      cmd: [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        "-c",
+        "protocol.file.allow=always",
+        "fetch",
+        "--recurse-submodules=no",
+        "--no-tags",
+        "--",
+        "/bare",
+        `refs/heads/${targetBranch}:refs/remotes/origin/${targetBranch}`,
+      ],
+      allowNetwork: false,
+      readOnly: false,
+      timeoutMs: 15_000,
+    }).catch(() => {});
+
+    if (options.branch) {
+      await execInIsolatedGitContainer({
+        workDir: options.workDir,
+        entrypoint: ["git"],
+        cmd: [
+          ...HARDENED_GIT_CONFIG_ARGS,
+          "branch",
+          `--set-upstream-to=origin/${targetBranch}`,
+          targetBranch,
+        ],
+        allowNetwork: false,
+        readOnly: false,
+        timeoutMs: 10_000,
+      }).catch(() => {});
+    }
+
+    return {
+      stdout: stage2.stdout,
+      stderr: stage2.stderr,
+    };
+  });
 }
 
 export interface IsolatedGitStatusSnapshot {

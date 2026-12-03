@@ -212,6 +212,7 @@ export async function ensureIdeImageBuilt(): Promise<void> {
         "--exclude=data/lsp/*",
         "--exclude=data/certs/*",
         "--exclude=data/ide-sockets/*",
+        "--exclude=data/git-staging/*",
         "--exclude=public/assets/*",
         "--exclude=public/ide-assets/*",
         "--exclude=.git_token",

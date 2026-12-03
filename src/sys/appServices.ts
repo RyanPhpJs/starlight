@@ -9,10 +9,13 @@ import { promisify } from "node:util";
 import { open, type RootDatabase } from "lmdb";
 import { ROOT_DIR } from "./config";
 import {
-  buildScopedGitAuthArgs,
   normalizeComparableRemoteUrl,
   runIsolatedGit,
   runIsolatedGitStatusBatch,
+  runStagedGitClone,
+  runStagedGitFetch,
+  runStagedGitPull,
+  runStagedGitPush,
   validateSafeGitRemoteUrl,
 } from "./gitRunner";
 import { getGlobalGitSettingsRaw } from "./globalSettings";
@@ -2437,30 +2440,11 @@ export async function runAppServiceGitAction(
     const shouldSendToken =
       typeof input.sendToken === "boolean" ? input.sendToken : !tokenOnlyOnPush;
 
-    let authArgs: string[] = [];
-    let secretsToRedact: string[] = [];
-    let allowedHost: string | undefined;
-    if (shouldSendToken) {
-      const scoped = buildScopedGitAuthArgs({ targetRemoteUrl: url });
-      authArgs = scoped.args;
-      secretsToRedact = scoped.secretsToRedact;
-      allowedHost = scoped.allowedHost;
-    }
-
-    const args = ["clone"];
-    if (safeBranch) {
-      args.push("-b", safeBranch);
-    }
-    args.push("--", url, ".");
-
-    const res = await runIsolatedGit({
+    const res = await runStagedGitClone({
       workDir: record.workDir,
-      args,
-      allowNetwork: true,
-      authArgs,
-      allowedHost,
-      expectedRemoteUrl: url,
-      secretsToRedact,
+      remoteUrl: url,
+      branch: safeBranch || undefined,
+      sendToken: shouldSendToken,
     });
     output = (res.stdout + "\n" + res.stderr).trim() || "Repositório clonado.";
     await db.put(key, {
@@ -2503,27 +2487,11 @@ export async function runAppServiceGitAction(
     const shouldSendToken =
       typeof input.sendToken === "boolean" ? input.sendToken : !tokenOnlyOnPush;
 
-    let authArgs: string[] = [];
-    let secretsToRedact: string[] = [];
-    let allowedHost: string | undefined;
-    if (shouldSendToken) {
-      const scoped = buildScopedGitAuthArgs({
-        targetRemoteUrl: actualOrigin,
-        expectedSavedRemoteUrl: record.git.remoteUrl,
-      });
-      authArgs = scoped.args;
-      secretsToRedact = scoped.secretsToRedact;
-      allowedHost = scoped.allowedHost;
-    }
-
-    const res = await runIsolatedGit({
+    const res = await runStagedGitFetch({
       workDir: record.workDir,
-      args: ["fetch", "--prune", "origin"],
-      allowNetwork: true,
-      authArgs,
-      allowedHost,
-      expectedRemoteUrl: actualOrigin,
-      secretsToRedact,
+      remoteUrl: actualOrigin,
+      expectedSavedRemoteUrl: record.git.remoteUrl,
+      sendToken: shouldSendToken,
     });
     output = (res.stdout + "\n" + res.stderr).trim() || "Fetch concluído.";
   } else if (input.action === "pull") {
@@ -2535,34 +2503,14 @@ export async function runAppServiceGitAction(
 
     const shouldSendToken =
       typeof input.sendToken === "boolean" ? input.sendToken : !tokenOnlyOnPush;
-
-    let authArgs: string[] = [];
-    let secretsToRedact: string[] = [];
-    let allowedHost: string | undefined;
-    if (shouldSendToken) {
-      const scoped = buildScopedGitAuthArgs({
-        targetRemoteUrl: actualOrigin,
-        expectedSavedRemoteUrl: record.git.remoteUrl,
-      });
-      authArgs = scoped.args;
-      secretsToRedact = scoped.secretsToRedact;
-      allowedHost = scoped.allowedHost;
-    }
-
     const safeBranch = validateSafeGitBranch(input.branch || "");
-    const args = ["pull", "origin"];
-    if (safeBranch) {
-      args.push(safeBranch);
-    }
 
-    const res = await runIsolatedGit({
+    const res = await runStagedGitPull({
       workDir: record.workDir,
-      args,
-      allowNetwork: true,
-      authArgs,
-      allowedHost,
-      expectedRemoteUrl: actualOrigin,
-      secretsToRedact,
+      remoteUrl: actualOrigin,
+      expectedSavedRemoteUrl: record.git.remoteUrl,
+      branch: safeBranch || undefined,
+      sendToken: shouldSendToken,
     });
     output = (res.stdout + "\n" + res.stderr).trim() || "Pull concluído.";
   } else if (input.action === "commit") {
@@ -2598,35 +2546,14 @@ export async function runAppServiceGitAction(
     validateSafeGitRemoteUrl(actualOrigin);
 
     const shouldSendToken = input.sendToken !== false;
-    let authArgs: string[] = [];
-    let secretsToRedact: string[] = [];
-    let allowedHost: string | undefined;
-    if (shouldSendToken) {
-      const scoped = buildScopedGitAuthArgs({
-        targetRemoteUrl: actualOrigin,
-        expectedSavedRemoteUrl: record.git.remoteUrl,
-      });
-      authArgs = scoped.args;
-      secretsToRedact = scoped.secretsToRedact;
-      allowedHost = scoped.allowedHost;
-    }
-
     const safeBranch = validateSafeGitBranch(input.branch || "");
-    const args = ["push"];
-    if (safeBranch) {
-      args.push("-u", "origin", safeBranch);
-    } else {
-      args.push("origin");
-    }
 
-    const res = await runIsolatedGit({
+    const res = await runStagedGitPush({
       workDir: record.workDir,
-      args,
-      allowNetwork: true,
-      authArgs,
-      allowedHost,
-      expectedRemoteUrl: actualOrigin,
-      secretsToRedact,
+      remoteUrl: actualOrigin,
+      expectedSavedRemoteUrl: record.git.remoteUrl,
+      branch: safeBranch || undefined,
+      sendToken: shouldSendToken,
     });
     output = (res.stdout + "\n" + res.stderr).trim() || "Push concluído.";
   } else if (input.action === "checkout") {
@@ -2635,14 +2562,14 @@ export async function runAppServiceGitAction(
     try {
       const res = await runIsolatedGit({
         workDir: record.workDir,
-        args: ["checkout", safeBranch],
+        args: ["checkout", "--no-recurse-submodules", safeBranch],
         allowNetwork: false,
       });
       output = (res.stdout + "\n" + res.stderr).trim();
     } catch {
       const res = await runIsolatedGit({
         workDir: record.workDir,
-        args: ["checkout", "-b", safeBranch],
+        args: ["checkout", "--no-recurse-submodules", "-b", safeBranch],
         allowNetwork: false,
       });
       output = (res.stdout + "\n" + res.stderr).trim();
