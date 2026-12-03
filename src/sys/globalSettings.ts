@@ -46,6 +46,7 @@ export interface BackupProviderConfig {
   sftpUsername?: string;
   sftpPassword?: string;
   sftpRemoteDir?: string;
+  sftpHostKey?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -72,6 +73,7 @@ export interface BackupProviderPublic {
   sftpUsername?: string;
   hasSftpPassword?: boolean;
   sftpRemoteDir?: string;
+  sftpHostKey?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -175,6 +177,7 @@ export function sanitizeBackupProvider(p: BackupProviderConfig): BackupProviderP
     sftpUsername: p.sftpUsername,
     hasSftpPassword: Boolean(p.sftpPassword && p.sftpPassword.length > 0),
     sftpRemoteDir: p.sftpRemoteDir,
+    sftpHostKey: p.sftpHostKey,
     createdAt: p.createdAt,
     updatedAt: p.updatedAt,
   };
@@ -205,6 +208,58 @@ export interface UpsertBackupProviderInput {
   sftpUsername?: string;
   sftpPassword?: string;
   sftpRemoteDir?: string;
+  sftpHostKey?: string;
+}
+
+const SSH_PUBLIC_KEY_ALGOS = new Set([
+  "ssh-ed25519",
+  "ssh-rsa",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "sk-ssh-ed25519@openssh.com",
+  "sk-ecdsa-sha2-nistp256@openssh.com",
+]);
+
+export function validateAndNormalizeSftpHostKey(raw: string | undefined): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    throw new RouteError(
+      400,
+      "Informe a chave pública SSH ou fingerprint SHA256 do servidor SFTP (ex.: ssh-ed25519 AAAA... ou SHA256:...) para proteger contra interceptação (MITM)."
+    );
+  }
+  if (/[\r\n\0]/.test(trimmed)) {
+    throw new RouteError(400, "Chave/fingerprint SSH do host SFTP inválida (não pode conter quebras de linha).");
+  }
+
+  if (/^SHA256:[A-Za-z0-9+/]+={0,2}$/.test(trimmed)) {
+    const digestPart = trimmed.slice("SHA256:".length).replace(/=+$/, "");
+    if (digestPart.length < 40 || digestPart.length > 48) {
+      throw new RouteError(400, "Fingerprint SHA256 SSH inválida.");
+    }
+    return `SHA256:${digestPart}`;
+  }
+
+  const tokens = trimmed.split(/\s+/);
+  let algo = "";
+  let keyB64 = "";
+  if (tokens.length >= 2 && SSH_PUBLIC_KEY_ALGOS.has(tokens[0])) {
+    algo = tokens[0];
+    keyB64 = tokens[1];
+  } else if (tokens.length >= 3 && SSH_PUBLIC_KEY_ALGOS.has(tokens[1])) {
+    algo = tokens[1];
+    keyB64 = tokens[2];
+  }
+
+  if (!algo || !keyB64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(keyB64) || keyB64.length < 24) {
+    throw new RouteError(
+      400,
+      "Formato de Host Key SSH inválido. Informe a chave pública (ex.: ssh-ed25519 AAAAC3...) ou fingerprint (ex.: SHA256:...)."
+    );
+  }
+
+  return `${algo} ${keyB64}`;
 }
 
 function validateAndNormalizeProviderInput(
@@ -280,17 +335,28 @@ function validateAndNormalizeProviderInput(
         ? input.sftpPassword
         : existing?.sftpPassword || "";
     const remoteDir = (input.sftpRemoteDir || "/backups").trim();
+    const rawHostKey =
+      input.sftpHostKey !== undefined && input.sftpHostKey.trim() !== ""
+        ? input.sftpHostKey
+        : existing?.sftpHostKey || "";
 
-    if (!host) throw new RouteError(400, "Informe o host do servidor SFTP.");
-    if (!username) throw new RouteError(400, "Informe o usuário SFTP.");
+    if (!host || host.startsWith("-") || /[\s\r\n\0]/.test(host)) {
+      throw new RouteError(400, "Informe um host SFTP válido.");
+    }
+    if (!username || username.startsWith("-") || /[\s\r\n\0]/.test(username)) {
+      throw new RouteError(400, "Informe um usuário SFTP válido.");
+    }
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
       throw new RouteError(400, "Porta SFTP inválida (1–65535).");
     }
+    const normalizedHostKey = validateAndNormalizeSftpHostKey(rawHostKey);
+
     base.sftpHost = host;
     base.sftpPort = port;
     base.sftpUsername = username;
     base.sftpPassword = password;
     base.sftpRemoteDir = remoteDir.replace(/\/+$/, "") || "/";
+    base.sftpHostKey = normalizedHostKey;
   }
 
   return base;
@@ -525,8 +591,8 @@ export async function updatePanelAccountCredentials(input: {
   if (nextUser.length < 2 || nextUser.length > 64) {
     throw new RouteError(400, "O username deve ter entre 2 e 64 caracteres.");
   }
-  if (hasNewPassword && (input.newPassword!.length < 4 || input.newPassword!.length > 128)) {
-    throw new RouteError(400, "A nova senha deve ter entre 4 e 128 caracteres.");
+  if (hasNewPassword && (input.newPassword!.length < 8 || input.newPassword!.length > 128)) {
+    throw new RouteError(400, "A nova senha deve ter entre 8 e 128 caracteres.");
   }
 
   const nextStoredPass = hasNewPassword

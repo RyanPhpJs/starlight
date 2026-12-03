@@ -32,6 +32,7 @@ interface ProviderFormState {
   sftpUsername: string;
   sftpPassword: string;
   sftpRemoteDir: string;
+  sftpHostKey: string;
 }
 
 function emptyForm(): ProviderFormState {
@@ -57,6 +58,7 @@ function emptyForm(): ProviderFormState {
     sftpUsername: "",
     sftpPassword: "",
     sftpRemoteDir: "/backups",
+    sftpHostKey: "",
   };
 }
 
@@ -83,6 +85,7 @@ function formFromProvider(p: BackupProviderPublic): ProviderFormState {
     sftpUsername: p.sftpUsername || "",
     sftpPassword: "",
     sftpRemoteDir: p.sftpRemoteDir || "/backups",
+    sftpHostKey: p.sftpHostKey || "",
   };
 }
 
@@ -158,6 +161,7 @@ function BackupProvidersView(props: {
         payload.sftpPassword = form.sftpPassword;
       }
       payload.sftpRemoteDir = form.sftpRemoteDir.trim();
+      payload.sftpHostKey = form.sftpHostKey.trim();
     }
 
     var req = form.id
@@ -667,6 +671,26 @@ function BackupProvidersView(props: {
                     }}
                     disabled={busy}
                   />
+                </div>
+                <div className="form-group">
+                  <label className="form-label">
+                    Chave Pública SSH ou Fingerprint SHA256 do Servidor (obrigatório)
+                  </label>
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... ou SHA256:..."
+                    value={form.sftpHostKey}
+                    onChange={function (e) {
+                      updateField("sftpHostKey", e.target.value);
+                    }}
+                    required
+                    disabled={busy}
+                  />
+                  <div className="ws-field-hint">
+                    Valida a identidade do servidor com StrictHostKeyChecking=yes para impedir interceptação (MITM). Obtenha com:{" "}
+                    <code>ssh-keyscan -p {form.sftpPort || "22"} {form.sftpHost || "host"}</code>
+                  </div>
                 </div>
               </div>
             ) : null}

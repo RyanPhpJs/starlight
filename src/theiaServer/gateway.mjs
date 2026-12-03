@@ -3,12 +3,12 @@
  *
  * Responsabilidades dentro do container `starlight_<wsId>_ide_app_<serviceId>` (imagem `starlight-theia`):
  * 1. Configura o terminal padrão do Theia para `/usr/local/bin/starlight-theia-shell`
- *    (que conecta diretamente à cópia do container do serviço).
+ *    (que encaminha apenas leitura/escrita/resize ao terminal bridge mediado pelo painel,
+ *    sem montar `docker.sock` neste container).
  * 2. Inicia o backend do Eclipse Theia em 127.0.0.1:3000 abrindo o workdir do serviço.
  * 3. Valida o token interno `X-Starlight-Ide-Token` do proxy do painel.
  * 4. Faz proxy HTTP + WebSocket removendo o prefixo `/ide/:serviceId` para o Theia.
- * 5. Controla o ciclo de vida sob demanda: encerra após 5 minutos sem WebSockets ativos,
- *    parando também o container cópia do terminal (`starlight_<wsId>_ide_<serviceId>`).
+ * 5. Controla o ciclo de vida sob demanda: encerra após 5 minutos sem WebSockets ativos.
  */
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -20,7 +20,6 @@ import path from "node:path";
 const GATEWAY_PORT = Number(process.env.IDE_PORT || "3100");
 const THEIA_PORT = 3000;
 const IDE_INTERNAL_TOKEN = (process.env.IDE_INTERNAL_TOKEN || "").trim();
-const DOCKER_SOCKET = process.env.DOCKER_SOCKET || "/var/run/docker.sock";
 const MODIFIED_SHELL_PATH = "/usr/local/bin/starlight-theia-shell";
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 
@@ -43,10 +42,6 @@ function loadServiceSpec() {
 
 const serviceSpec = loadServiceSpec();
 const containerWorkDir = (serviceSpec && serviceSpec.containerWorkDir) || "/home/container";
-const terminalCopyContainerName =
-  serviceSpec && serviceSpec.workspaceId && serviceSpec.id
-    ? `starlight_${serviceSpec.workspaceId}_ide_${serviceSpec.id}`
-    : "";
 
 function safeTokenEquals(a, b) {
   if (!a || !b) return false;
@@ -105,31 +100,6 @@ function writeTheiaTerminalSettings() {
       // ignora diretórios não graváveis
     }
   }
-}
-
-function stopTerminalCopyContainer() {
-  if (!terminalCopyContainerName) return Promise.resolve();
-  return new Promise((resolve) => {
-    const req = http.request(
-      {
-        socketPath: DOCKER_SOCKET,
-        path: `/containers/${encodeURIComponent(terminalCopyContainerName)}/stop?t=3`,
-        method: "POST",
-        headers: { Host: "docker" },
-        timeout: 5000,
-      },
-      (res) => {
-        res.resume();
-        res.on("end", () => resolve());
-      }
-    );
-    req.on("error", () => resolve());
-    req.on("timeout", () => {
-      req.destroy();
-      resolve();
-    });
-    req.end();
-  });
 }
 
 function checkTheiaReady() {
@@ -219,7 +189,6 @@ async function gracefulShutdown(reason) {
   } catch {
     // ignore
   }
-  await stopTerminalCopyContainer();
   process.exit(0);
 }
 

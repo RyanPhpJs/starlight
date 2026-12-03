@@ -29,6 +29,7 @@ const providerFieldsSchema = {
   sftpUsername: z.string().max(200).optional(),
   sftpPassword: z.string().max(512).optional(),
   sftpRemoteDir: z.string().max(500).optional(),
+  sftpHostKey: z.string().max(2048).optional(),
 };
 
 export const get = route(async () => {
@@ -82,6 +83,7 @@ export const post = route(
       sftpUsername: body.sftpUsername,
       sftpPassword: body.sftpPassword,
       sftpRemoteDir: body.sftpRemoteDir,
+      sftpHostKey: body.sftpHostKey,
     });
     return success({ providers }, 201);
   }
@@ -111,6 +113,7 @@ export const put = route(
       sftpUsername: z.string().max(200).optional(),
       sftpPassword: z.string().max(512).optional(),
       sftpRemoteDir: z.string().max(500).optional(),
+      sftpHostKey: z.string().max(2048).optional(),
     },
   },
   async ({ body }) => {
@@ -135,6 +138,7 @@ export const put = route(
       sftpUsername: body.sftpUsername,
       sftpPassword: body.sftpPassword,
       sftpRemoteDir: body.sftpRemoteDir,
+      sftpHostKey: body.sftpHostKey,
     });
     return { providers };
   }

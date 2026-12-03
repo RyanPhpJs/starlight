@@ -28,6 +28,10 @@ data/lsp/*
 !data/lsp/.CLEAN.txt
 data/ide-themes/*
 !data/ide-themes/.CLEAN.txt
+data/certs/*
+!data/certs/.CLEAN.txt
+data/ide-sockets/*
+!data/ide-sockets/.CLEAN.txt
 
 # Assets compilados do frontend e da IDE (gerados no build / Dockerfile)
 public/assets/*

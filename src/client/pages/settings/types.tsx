@@ -25,6 +25,7 @@ export interface BackupProviderPublic {
   sftpUsername?: string;
   hasSftpPassword?: boolean;
   sftpRemoteDir?: string;
+  sftpHostKey?: string;
   createdAt: number;
   updatedAt: number;
 }

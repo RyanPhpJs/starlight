@@ -32,8 +32,8 @@ function AccountSettingsView(props: {
       return;
     }
 
-    if (newPassword && newPassword.length < 4) {
-      setError("A nova senha deve ter no mínimo 4 caracteres.");
+    if (newPassword && newPassword.length < 8) {
+      setError("A nova senha deve ter no mínimo 8 caracteres.");
       return;
     }
 
@@ -75,7 +75,10 @@ function AccountSettingsView(props: {
             changes.length > 0
               ? "Credenciais atualizadas com sucesso (" +
                   changes.join(" e ") +
-                  "). As alterações já estão em vigor."
+                  ")." +
+                  (res.data.passwordChanged
+                    ? " Todas as outras sessões ativas foram encerradas."
+                    : " As alterações já estão em vigor.")
               : "Nenhuma alteração detectada nas credenciais."
           );
         }
@@ -162,11 +165,13 @@ function AccountSettingsView(props: {
                 <input
                   type="password"
                   className="form-input"
-                  placeholder="Mínimo 4 caracteres"
+                  placeholder="Mínimo 8 caracteres"
                   value={newPassword}
                   onChange={function (e) {
                     setNewPassword(e.target.value);
                   }}
+                  minLength={8}
+                  maxLength={128}
                   disabled={busy}
                 />
               </div>

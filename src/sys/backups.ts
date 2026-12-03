@@ -261,23 +261,140 @@ async function ensureWebdavDirectories(
   }
 }
 
+export function computeSshKeySha256Fingerprint(keyBase64: string): string {
+  const raw = Buffer.from(keyBase64.trim(), "base64");
+  const digest = crypto.createHash("sha256").update(raw).digest("base64").replace(/=+$/, "");
+  return `SHA256:${digest}`;
+}
+
+export async function preparePinnedSftpKnownHosts(
+  provider: BackupProviderConfig
+): Promise<{ knownHostsPath: string; cleanup: () => Promise<void> }> {
+  const host = (provider.sftpHost || "").trim();
+  const port = Number(provider.sftpPort) || 22;
+  const rawHostKey = (provider.sftpHostKey || "").trim();
+
+  if (!host || host.startsWith("-") || /[\s\r\n\0]/.test(host)) {
+    throw new RouteError(400, "Host SFTP inválido.");
+  }
+  if (!rawHostKey) {
+    throw new RouteError(
+      400,
+      "Host Key SSH não configurada para este provedor SFTP. Configure a chave pública ou fingerprint SHA256 em Configurações → Provedores de Backup para impedir interceptação (MITM)."
+    );
+  }
+  if (/[\r\n\0]/.test(rawHostKey)) {
+    throw new RouteError(400, "Host Key SSH inválida.");
+  }
+
+  const hostPattern = port === 22 ? host : `[${host}]:${port}`;
+  let knownHostsLine = "";
+
+  if (rawHostKey.startsWith("SHA256:")) {
+    const expectedFp = `SHA256:${rawHostKey.slice("SHA256:".length).replace(/=+$/, "")}`;
+    let scanStdout = "";
+    try {
+      const scanRes = await execFileAsync(
+        "ssh-keyscan",
+        ["-T", "10", "-p", String(port), "--", host],
+        {
+          timeout: 15_000,
+          signal: getShutdownAbortSignal(),
+        }
+      );
+      scanStdout = scanRes.stdout || "";
+    } catch (err: any) {
+      throw new RouteError(
+        502,
+        `Falha ao obter a chave do host SFTP ${host}:${port} para validar o fingerprint SHA256: ${(err?.stderr || err?.message || "erro de conexão").trim()}`
+      );
+    }
+
+    const expectedBuf = Buffer.from(expectedFp, "utf8");
+    for (const line of scanStdout.split(/\r?\n/)) {
+      const clean = line.trim();
+      if (!clean || clean.startsWith("#")) continue;
+      const parts = clean.split(/\s+/);
+      if (parts.length < 3) continue;
+      const algo = parts[1];
+      const keyB64 = parts[2];
+      const actualFp = computeSshKeySha256Fingerprint(keyB64);
+      const actualBuf = Buffer.from(actualFp, "utf8");
+      if (actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+        knownHostsLine = `${hostPattern} ${algo} ${keyB64}\n`;
+        break;
+      }
+    }
+
+    if (!knownHostsLine) {
+      throw new RouteError(
+        403,
+        `Verificação de identidade SFTP falhou para ${host}:${port}: nenhuma chave apresentada corresponde ao fingerprint ${expectedFp} (possível ataque MITM ou rotação não autorizada de chave).`
+      );
+    }
+  } else {
+    const parts = rawHostKey.split(/\s+/);
+    let algo = "";
+    let keyB64 = "";
+    if (parts.length >= 2 && /^(?:ssh-|ecdsa-sha2-|sk-)/.test(parts[0])) {
+      algo = parts[0];
+      keyB64 = parts[1];
+    } else if (parts.length >= 3 && /^(?:ssh-|ecdsa-sha2-|sk-)/.test(parts[1])) {
+      algo = parts[1];
+      keyB64 = parts[2];
+    }
+    if (!algo || !keyB64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(keyB64)) {
+      throw new RouteError(
+        400,
+        "Host Key SSH configurada no provedor SFTP é inválida. Use 'ssh-ed25519 AAAA...' ou 'SHA256:...'."
+      );
+    }
+    knownHostsLine = `${hostPattern} ${algo} ${keyB64}\n`;
+  }
+
+  const knownHostsPath = path.join(
+    os.tmpdir(),
+    `starlight-sftp-kh-${crypto.randomBytes(12).toString("hex")}`
+  );
+  await fsp.writeFile(knownHostsPath, knownHostsLine, {
+    encoding: "utf8",
+    mode: 0o600,
+    flag: "wx",
+  });
+
+  return {
+    knownHostsPath,
+    cleanup: async () => {
+      await fsp.unlink(knownHostsPath).catch(() => {});
+    },
+  };
+}
+
 async function runSftpCommand(
   provider: BackupProviderConfig,
   args: string[],
   cmdBin: "scp" | "ssh"
 ): Promise<string> {
-  const host = provider.sftpHost || "";
+  const host = (provider.sftpHost || "").trim();
   const port = String(provider.sftpPort || 22);
-  const user = provider.sftpUsername || "";
+  const user = (provider.sftpUsername || "").trim();
   const password = provider.sftpPassword || "";
   const portFlag = cmdBin === "scp" ? "-P" : "-p";
+
+  const pinned = await preparePinnedSftpKnownHosts(provider);
+
   const baseArgs = [
     "-o",
-    "StrictHostKeyChecking=no",
+    "StrictHostKeyChecking=yes",
     "-o",
-    "UserKnownHostsFile=/dev/null",
+    `UserKnownHostsFile=${pinned.knownHostsPath}`,
+    "-o",
+    "GlobalKnownHostsFile=/dev/null",
+    "-o",
+    "CheckHostIP=no",
     "-o",
     "ConnectTimeout=15",
+    ...(password ? [] : ["-o", "BatchMode=yes"]),
     portFlag,
     port,
     ...args,
@@ -298,6 +415,9 @@ async function runSftpCommand(
     });
     return res.stdout || "";
   } catch (err: any) {
+    if (err instanceof RouteError) {
+      throw err;
+    }
     if (err?.code === "ENOENT" && password) {
       throw new RouteError(
         500,
@@ -308,6 +428,8 @@ async function runSftpCommand(
       500,
       `Erro SFTP (${user}@${host}): ${(err?.stderr || err?.message || "falha de conexão").trim()}`
     );
+  } finally {
+    await pinned.cleanup();
   }
 }
 

@@ -21,13 +21,13 @@ function evaluatePasswordStrength(pass: string): {
     return { level: "empty", label: "", percent: 0 };
   }
   var score = 0;
-  if (pass.length >= 6) score += 1;
-  if (pass.length >= 10) score += 1;
+  if (pass.length >= 8) score += 1;
+  if (pass.length >= 12) score += 1;
   if (/[a-z]/.test(pass) && /[A-Z]/.test(pass)) score += 1;
   if (/\d/.test(pass)) score += 1;
   if (/[^a-zA-Z0-9]/.test(pass)) score += 1;
 
-  if (pass.length < 6 || score <= 1) {
+  if (pass.length < 8 || score <= 1) {
     return { level: "weak", label: "Fraca", percent: 33 };
   }
   if (score <= 3) {
@@ -58,8 +58,8 @@ export function SetupPage({ initialError }: SetupPageProps) {
       setError("O usuário não pode conter espaços.");
       return;
     }
-    if (password.length < 4 || password.length > 128) {
-      setError("A senha deve ter entre 4 e 128 caracteres.");
+    if (password.length < 8 || password.length > 128) {
+      setError("A senha deve ter entre 8 e 128 caracteres.");
       return;
     }
     if (password !== confirmPassword) {
@@ -170,14 +170,14 @@ export function SetupPage({ initialError }: SetupPageProps) {
                 type={showPassword ? "text" : "password"}
                 className="form-input"
                 autoComplete="new-password"
-                placeholder="Mínimo 4 caracteres (recomendado 10+)"
+                placeholder="Mínimo 8 caracteres (recomendado 12+)"
                 value={password}
                 onChange={function (e) {
                   setPassword(e.target.value);
                 }}
                 disabled={submitting}
                 required
-                minLength={4}
+                minLength={8}
                 maxLength={128}
               />
 
@@ -213,7 +213,7 @@ export function SetupPage({ initialError }: SetupPageProps) {
                 }}
                 disabled={submitting}
                 required
-                minLength={4}
+                minLength={8}
                 maxLength={128}
               />
             </div>

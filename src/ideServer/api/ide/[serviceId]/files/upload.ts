@@ -1,14 +1,13 @@
 import { RouteError } from "@app/router";
 import type { Request, Response } from "express";
-import fs from "node:fs";
-import fsp from "node:fs/promises";
+import type fsp from "node:fs/promises";
 import { findAppServiceFastMetaByServiceId } from "../../../../../sys/appServices";
-import { resolveUploadDestination } from "../../../../../sys/fileManager";
+import { openUploadDestinationHandle } from "../../../../../sys/fileManager";
 
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 
 export const post = async (req: Request, res: Response) => {
-  let destFullPath = "";
+  let fh: fsp.FileHandle | null = null;
 
   try {
     const meta = findAppServiceFastMetaByServiceId(String(req.params.serviceId || ""));
@@ -26,8 +25,8 @@ export const post = async (req: Request, res: Response) => {
       return;
     }
 
-    const dest = await resolveUploadDestination(meta.workspaceId, meta.id, dirPath, fileName);
-    destFullPath = dest.fullPath;
+    const dest = await openUploadDestinationHandle(meta.workspaceId, meta.id, dirPath, fileName);
+    fh = dest.fh;
 
     if (req.readableEnded) {
       const content =
@@ -36,8 +35,10 @@ export const post = async (req: Request, res: Response) => {
           : req.body !== undefined
             ? JSON.stringify(req.body, null, 2)
             : "";
-      await fsp.writeFile(destFullPath, content, "utf8");
-      const stat = await fsp.stat(destFullPath);
+      await fh.writeFile(content, "utf8");
+      const stat = await fh.stat();
+      await fh.close();
+      fh = null;
       res.status(201).json({
         ok: true,
         data: {
@@ -49,8 +50,10 @@ export const post = async (req: Request, res: Response) => {
       return;
     }
 
+    const activeFh = fh;
+    fh = null;
     const totalWritten = await new Promise<number>((resolve, reject) => {
-      const writeStream = fs.createWriteStream(destFullPath);
+      const writeStream = activeFh.createWriteStream({ autoClose: true });
       let bytes = 0;
       let aborted = false;
 
@@ -97,8 +100,8 @@ export const post = async (req: Request, res: Response) => {
       },
     });
   } catch (err: any) {
-    if (destFullPath) {
-      await fsp.rm(destFullPath, { force: true }).catch(() => {});
+    if (fh) {
+      await fh.close().catch(() => {});
     }
     const status = err instanceof RouteError ? err.status : 500;
     res.status(status).json({

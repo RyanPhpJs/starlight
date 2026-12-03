@@ -2,18 +2,38 @@ import { RouteError } from "@app/router";
 import type { Request, Response } from "express";
 import {
   applySafeRawFileHeaders,
-  resolveRawServiceFile,
+  openRawServiceFile,
 } from "../../../../../../../src/sys/fileManager";
 
 export const get = async (req: Request, res: Response) => {
+  let openedFh: { close(): Promise<void> } | null = null;
   try {
     const workspaceId = String(req.params.id || "");
     const serviceId = String(req.params.serviceId || "");
     const filePath = typeof req.query.path === "string" ? req.query.path : "";
-    const resolved = await resolveRawServiceFile(workspaceId, serviceId, filePath);
-    applySafeRawFileHeaders(res, resolved.name);
-    res.sendFile(resolved.fullPath, { dotfiles: "allow" });
+    const opened = await openRawServiceFile(workspaceId, serviceId, filePath);
+    openedFh = opened.fh;
+
+    applySafeRawFileHeaders(res, opened.name);
+    res.setHeader("Content-Length", String(opened.stat.size));
+
+    const stream = opened.fh.createReadStream({ autoClose: true });
+    openedFh = null;
+    res.once("close", () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.on("error", () => {
+      if (!res.headersSent) {
+        res.status(500).json({ ok: false, error: "Erro ao transmitir arquivo." });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
   } catch (err: any) {
+    if (openedFh) {
+      await openedFh.close().catch(() => {});
+    }
     const status = err instanceof RouteError ? err.status : 500;
     res.status(status).json({
       ok: false,

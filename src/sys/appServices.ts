@@ -2079,15 +2079,32 @@ export async function createAppServiceCertificate(
   }
 
   const certId = generateUuidV7Compact();
-  const certDir = path.join(record.workDir, ".certs", certId);
+  // Armazena certificados em pasta privada do painel (FORA do workDir montado no container do usuário)
+  // impedindo exploração via symlink malicioso em workDir/.certs.
+  const certsRootDir = path.join(ROOT_DIR, "data", "certs");
+  const serviceCertsDir = path.join(certsRootDir, workspace.id, serviceId);
+  const certDir = path.join(serviceCertsDir, certId);
   const now = Date.now();
   let cert: AppServiceCertificate;
 
   if (input.type === "self-signed") {
     const days = Math.min(3650, Math.max(1, Number(input.days) || 365));
-    await fsp.mkdir(certDir, { recursive: true });
-    const keyPath = path.join(certDir, "key.pem");
-    const certPath = path.join(certDir, "cert.pem");
+    await fsp.mkdir(certsRootDir, { recursive: true, mode: 0o700 });
+    await fsp.mkdir(serviceCertsDir, { recursive: true, mode: 0o700 });
+    await fsp.mkdir(certDir, { recursive: false, mode: 0o700 });
+
+    const realCertsRoot = await fsp.realpath(certsRootDir);
+    const realCertDir = await fsp.realpath(certDir);
+    const certDirStat = await fsp.lstat(certDir);
+    if (
+      certDirStat.isSymbolicLink() ||
+      !realCertDir.startsWith(realCertsRoot + path.sep)
+    ) {
+      throw new RouteError(403, "Diretório de certificado inválido (symlink não permitido).");
+    }
+
+    const keyPath = path.join(realCertDir, "key.pem");
+    const certPath = path.join(realCertDir, "cert.pem");
 
     try {
       await execFileAsync(
@@ -2190,7 +2207,43 @@ export async function deleteAppServiceCertificate(
   if (target.certPath) {
     const certDir = path.dirname(target.certPath);
     if (path.basename(certDir) === target.id) {
-      await fsp.rm(certDir, { recursive: true, force: true }).catch(() => {});
+      try {
+        const certDirLstat = await fsp.lstat(certDir);
+        if (!certDirLstat.isSymbolicLink() && certDirLstat.isDirectory()) {
+          const realCertDir = await fsp.realpath(certDir);
+          const certsRootDir = path.join(ROOT_DIR, "data", "certs");
+          let allowed = false;
+
+          if (fs.existsSync(certsRootDir)) {
+            const realCertsRoot = await fsp.realpath(certsRootDir);
+            if (realCertDir.startsWith(realCertsRoot + path.sep)) {
+              allowed = true;
+            }
+          }
+
+          // Compatibilidade segura com certificados legados em workDir/.certs (sem seguir symlinks)
+          if (!allowed && fs.existsSync(record.workDir)) {
+            const legacyCertsBase = path.join(record.workDir, ".certs");
+            const legacyBaseStat = await fsp.lstat(legacyCertsBase).catch(() => null);
+            if (legacyBaseStat && !legacyBaseStat.isSymbolicLink() && legacyBaseStat.isDirectory()) {
+              const realLegacyBase = await fsp.realpath(legacyCertsBase);
+              const realWorkDir = await fsp.realpath(record.workDir);
+              if (
+                realLegacyBase.startsWith(realWorkDir + path.sep) &&
+                realCertDir.startsWith(realLegacyBase + path.sep)
+              ) {
+                allowed = true;
+              }
+            }
+          }
+
+          if (allowed) {
+            await fsp.rm(realCertDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      } catch {
+        // diretório já removido ou inacessível
+      }
     }
   }
 
@@ -2386,10 +2439,12 @@ export async function runAppServiceGitAction(
 
     let authArgs: string[] = [];
     let secretsToRedact: string[] = [];
+    let allowedHost: string | undefined;
     if (shouldSendToken) {
       const scoped = buildScopedGitAuthArgs({ targetRemoteUrl: url });
       authArgs = scoped.args;
       secretsToRedact = scoped.secretsToRedact;
+      allowedHost = scoped.allowedHost;
     }
 
     const args = ["clone"];
@@ -2403,6 +2458,8 @@ export async function runAppServiceGitAction(
       args,
       allowNetwork: true,
       authArgs,
+      allowedHost,
+      expectedRemoteUrl: url,
       secretsToRedact,
     });
     output = (res.stdout + "\n" + res.stderr).trim() || "Repositório clonado.";
@@ -2448,6 +2505,7 @@ export async function runAppServiceGitAction(
 
     let authArgs: string[] = [];
     let secretsToRedact: string[] = [];
+    let allowedHost: string | undefined;
     if (shouldSendToken) {
       const scoped = buildScopedGitAuthArgs({
         targetRemoteUrl: actualOrigin,
@@ -2455,6 +2513,7 @@ export async function runAppServiceGitAction(
       });
       authArgs = scoped.args;
       secretsToRedact = scoped.secretsToRedact;
+      allowedHost = scoped.allowedHost;
     }
 
     const res = await runIsolatedGit({
@@ -2462,6 +2521,8 @@ export async function runAppServiceGitAction(
       args: ["fetch", "--prune", "origin"],
       allowNetwork: true,
       authArgs,
+      allowedHost,
+      expectedRemoteUrl: actualOrigin,
       secretsToRedact,
     });
     output = (res.stdout + "\n" + res.stderr).trim() || "Fetch concluído.";
@@ -2477,6 +2538,7 @@ export async function runAppServiceGitAction(
 
     let authArgs: string[] = [];
     let secretsToRedact: string[] = [];
+    let allowedHost: string | undefined;
     if (shouldSendToken) {
       const scoped = buildScopedGitAuthArgs({
         targetRemoteUrl: actualOrigin,
@@ -2484,6 +2546,7 @@ export async function runAppServiceGitAction(
       });
       authArgs = scoped.args;
       secretsToRedact = scoped.secretsToRedact;
+      allowedHost = scoped.allowedHost;
     }
 
     const safeBranch = validateSafeGitBranch(input.branch || "");
@@ -2497,6 +2560,8 @@ export async function runAppServiceGitAction(
       args,
       allowNetwork: true,
       authArgs,
+      allowedHost,
+      expectedRemoteUrl: actualOrigin,
       secretsToRedact,
     });
     output = (res.stdout + "\n" + res.stderr).trim() || "Pull concluído.";
@@ -2535,6 +2600,7 @@ export async function runAppServiceGitAction(
     const shouldSendToken = input.sendToken !== false;
     let authArgs: string[] = [];
     let secretsToRedact: string[] = [];
+    let allowedHost: string | undefined;
     if (shouldSendToken) {
       const scoped = buildScopedGitAuthArgs({
         targetRemoteUrl: actualOrigin,
@@ -2542,6 +2608,7 @@ export async function runAppServiceGitAction(
       });
       authArgs = scoped.args;
       secretsToRedact = scoped.secretsToRedact;
+      allowedHost = scoped.allowedHost;
     }
 
     const safeBranch = validateSafeGitBranch(input.branch || "");
@@ -2557,6 +2624,8 @@ export async function runAppServiceGitAction(
       args,
       allowNetwork: true,
       authArgs,
+      allowedHost,
+      expectedRemoteUrl: actualOrigin,
       secretsToRedact,
     });
     output = (res.stdout + "\n" + res.stderr).trim() || "Push concluído.";

@@ -7,9 +7,30 @@ if (process.env.REBUILD == "1") {
   process.stdout.write(out);
 }
 
+function parseCliPort(argv: string[]): number | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--port" || arg === "-p") {
+      const next = argv[i + 1];
+      if (next) {
+        const parsed = Number(next.trim());
+        if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+          return parsed;
+        }
+      }
+    } else if (arg.startsWith("--port=")) {
+      const parsed = Number(arg.slice("--port=".length).trim());
+      if (Number.isInteger(parsed) && parsed > 0 && parsed <= 65535) {
+        return parsed;
+      }
+    }
+  }
+  return undefined;
+}
+
 const application = new Application();
 installProcessSignalHandlers(async () => {
   await application.stop();
 });
 
-application.start(2053);
+application.start(parseCliPort(process.argv.slice(2)));

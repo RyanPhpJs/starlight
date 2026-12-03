@@ -1,4 +1,5 @@
 import { route, z } from "@app/router";
+import { invalidateAllOtherPanelSessions } from "../../../src/sys/application";
 import {
   getPanelAccountInfo,
   updatePanelAccountCredentials,
@@ -23,10 +24,36 @@ export const put = route(
       newPassword: body.newPassword,
     });
 
-    if (request.session) {
+    let revokedSessions = 0;
+
+    if (result.passwordChanged) {
+      if (request.session && typeof request.session.regenerate === "function") {
+        await new Promise<void>((resolve, reject) => {
+          request.session.regenerate((err) => {
+            if (err) {
+              reject(err);
+              return;
+            }
+            request.session.authenticated = true;
+            request.session.user = result.username;
+            request.session.save((saveErr) => {
+              if (saveErr) {
+                reject(saveErr);
+                return;
+              }
+              resolve();
+            });
+          });
+        });
+      }
+      revokedSessions = await invalidateAllOtherPanelSessions(request.sessionID);
+    } else if (request.session) {
       request.session.user = result.username;
     }
 
-    return result;
+    return {
+      ...result,
+      revokedSessions,
+    };
   }
 );

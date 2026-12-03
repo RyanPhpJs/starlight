@@ -67,6 +67,43 @@ export class LmdbSessionStore extends session.Store {
   touch(sid: string, sess: session.SessionData, callback?: () => void): void {
     this.set(sid, sess, () => callback?.());
   }
+
+  async destroyAllExcept(keepSid?: string): Promise<number> {
+    const keysToRemove: string[] = [];
+    for (const key of this.db.getKeys()) {
+      const sid = String(key);
+      if (!keepSid || sid !== keepSid) {
+        keysToRemove.push(sid);
+      }
+    }
+    for (const sid of keysToRemove) {
+      await this.db.remove(sid);
+    }
+    return keysToRemove.length;
+  }
+}
+
+let activeSessionStore: LmdbSessionStore | null = null;
+
+/**
+ * Invalida todas as outras sessões ativas do painel armazenadas no LMDB,
+ * mantendo opcionalmente apenas o SID da sessão atual.
+ */
+export async function invalidateAllOtherPanelSessions(keepSid?: string): Promise<number> {
+  if (activeSessionStore) {
+    return activeSessionStore.destroyAllExcept(keepSid);
+  }
+  const sessionDbPath = join(ROOT_DIR, "db", "session.lmdb");
+  if (!fs.existsSync(sessionDbPath)) {
+    return 0;
+  }
+  const db = open(sessionDbPath, { compression: true });
+  try {
+    const tempStore = new LmdbSessionStore(db);
+    return await tempStore.destroyAllExcept(keepSid);
+  } finally {
+    await db.close();
+  }
 }
 
 export class Application {
@@ -99,6 +136,9 @@ export class Application {
       compression: true,
     });
 
+    const sessionStore = new LmdbSessionStore(db);
+    activeSessionStore = sessionStore;
+
     this.sessionMiddleware = session({
       name: "starlight_sess_id",
       secret: sessionSecret,
@@ -110,7 +150,7 @@ export class Application {
         secure: true,
         maxAge: 1000 * 60 * 60 * 12,
       },
-      store: new LmdbSessionStore(db),
+      store: sessionStore,
     });
     this.app.use(this.sessionMiddleware);
 

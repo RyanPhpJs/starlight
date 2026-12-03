@@ -41,11 +41,25 @@ export const HARDENED_GIT_CONFIG_ARGS: readonly string[] = [
   "-c",
   "core.attributesfile=/dev/null",
   "-c",
+  "core.gitproxy=",
+  "-c",
   "credential.helper=",
   "-c",
   "protocol.ext.allow=never",
   "-c",
   "protocol.file.allow=never",
+  "-c",
+  "http.proxy=",
+  "-c",
+  "http.sslVerify=true",
+  "-c",
+  "http.sslCAInfo=",
+  "-c",
+  "http.sslCAPath=",
+  "-c",
+  "http.followRedirects=false",
+  "-c",
+  "remote.origin.proxy=",
 ];
 
 let resolvedGitImageCache: string | null = null;
@@ -213,10 +227,230 @@ export function buildScopedGitAuthArgs(options: {
 
   return {
     // Escopo estrito por URL no Git: o header só é anexado para https://<allowedHost>/...
-    args: ["-c", `http.${scopedOrigin}.extraHeader=AUTHORIZATION: Basic ${basic}`],
+    // e reforça proxy vazio + sslVerify=true também no escopo da URL.
+    args: [
+      "-c",
+      `http.${scopedOrigin}.proxy=`,
+      "-c",
+      `http.${scopedOrigin}.sslVerify=true`,
+      "-c",
+      `http.${scopedOrigin}.sslCAInfo=`,
+      "-c",
+      `http.${scopedOrigin}.sslCAPath=`,
+      "-c",
+      `http.${scopedOrigin}.followRedirects=false`,
+      "-c",
+      `http.${scopedOrigin}.extraHeader=AUTHORIZATION: Basic ${basic}`,
+    ],
     secretsToRedact: [globalGit.accessToken, basic],
     allowedHost,
   };
+}
+
+/**
+ * Inspeciona a saída de `git config --list --null` em busca de diretivas em `.git/config`
+ * (ou arquivos incluídos via `include.path`) capazes de interceptar ou redirecionar
+ * credenciais/tokens HTTP(S) (ex.: `http.proxy`, `http.<url>.proxy`, `http.sslVerify=false`,
+ * `http.sslCAInfo`, `remote.*.proxy`, `url.*.insteadOf`, `include.path`, etc.).
+ */
+export function inspectDangerousGitConfigEntries(rawNullConfig: string): string[] {
+  const violations: string[] = [];
+  if (!rawNullConfig) return violations;
+
+  const entries = rawNullConfig.split("\0").filter((entry) => entry.length > 0);
+  for (const entry of entries) {
+    const nlIdx = entry.indexOf("\n");
+    const rawKey = nlIdx === -1 ? entry : entry.slice(0, nlIdx);
+    const rawVal = nlIdx === -1 ? "" : entry.slice(nlIdx + 1).trim();
+    const key = rawKey.trim().toLowerCase();
+    const valLower = rawVal.toLowerCase();
+
+    if (!key) continue;
+
+    // 1. Proxy HTTP/remote/core (global ou por URL específica: http.<url>.proxy)
+    if (
+      /^http(?:\..+)?\.proxy$/.test(key) ||
+      /^remote\..+\.proxy$/.test(key) ||
+      key === "core.gitproxy"
+    ) {
+      if (rawVal !== "") {
+        violations.push(`${rawKey}=${rawVal}`);
+      }
+      continue;
+    }
+
+    // 2. Desabilitação de verificação TLS/SSL (global ou por URL específica)
+    if (
+      /^http(?:\..+)?\.sslverify$/.test(key) ||
+      /^http(?:\..+)?\.schannelcheckrevoke$/.test(key)
+    ) {
+      if (valLower !== "true" && valLower !== "1" && valLower !== "yes" && valLower !== "on") {
+        violations.push(`${rawKey}=${rawVal}`);
+      }
+      continue;
+    }
+
+    // 3. CAs/chaves/backends TLS customizados (MITM com CA injetada no repo)
+    if (
+      /^http(?:\..+)?\.sslcainfo$/.test(key) ||
+      /^http(?:\..+)?\.sslcapath$/.test(key) ||
+      /^http(?:\..+)?\.pinnedpubkey$/.test(key) ||
+      /^http(?:\..+)?\.sslbackend$/.test(key) ||
+      /^http(?:\..+)?\.extraheader$/.test(key)
+    ) {
+      if (rawVal !== "") {
+        violations.push(`${rawKey}`);
+      }
+      continue;
+    }
+
+    // 4. Redirecionamento HTTP automático
+    if (/^http(?:\..+)?\.followredirects$/.test(key)) {
+      if (valLower !== "false" && valLower !== "0" && valLower !== "no" && valLower !== "off") {
+        violations.push(`${rawKey}=${rawVal}`);
+      }
+      continue;
+    }
+
+    // 5. Reescrita de URLs (url.<evil>.insteadOf = https://github.com/)
+    if (/^url\..+\.(?:push)?insteadof$/.test(key)) {
+      violations.push(`${rawKey}=${rawVal}`);
+      continue;
+    }
+
+    // 6. Inclusão externa de configurações (pode carregar proxy/sslVerify de outro arquivo)
+    if (key === "include.path" || /^includeif\..+\.path$/.test(key)) {
+      violations.push(`${rawKey}=${rawVal}`);
+      continue;
+    }
+
+    // 7. Credential helpers / hooks / askpass definidos no repo
+    if (
+      /^credential(?:\..+)?\.helper$/.test(key) ||
+      key === "core.askpass" ||
+      key === "core.sshcommand"
+    ) {
+      if (rawVal !== "") {
+        violations.push(`${rawKey}`);
+      }
+      continue;
+    }
+  }
+
+  return Array.from(new Set(violations));
+}
+
+/**
+ * Audita o `.git/config` local dentro de um container isolado SEM REDE e SOMENTE-LEITURA
+ * antes de autorizar o envio de qualquer token Git. Bloqueia com 403 se houver proxy,
+ * `sslVerify=false`, CA customizada, `insteadOf`, `include.path` ou `pushurl` divergente.
+ */
+export async function assertGitConfigSafeForAuth(
+  workDir: string,
+  options?: { allowedHost?: string; expectedRemoteUrl?: string }
+): Promise<void> {
+  const gitMarker = path.join(workDir, ".git");
+  if (!fs.existsSync(gitMarker)) {
+    return;
+  }
+
+  // Lê configuração local (com e sem --includes) + URLs efetivas de push em container sem rede
+  const rawLocal = await execInIsolatedGitContainer({
+    workDir,
+    entrypoint: ["git"],
+    cmd: [...HARDENED_GIT_CONFIG_ARGS, "config", "--local", "--no-includes", "--list", "--null"],
+    allowNetwork: false,
+    readOnly: true,
+    timeoutMs: 15_000,
+  });
+
+  if (rawLocal.exitCode !== 0) {
+    throw new RouteError(
+      403,
+      `Envio do token Git bloqueado: não foi possível auditar .git/config com segurança (${(rawLocal.stderr || "repositório inválido").trim()}).`
+    );
+  }
+
+  const rawIncluded = await execInIsolatedGitContainer({
+    workDir,
+    entrypoint: ["git"],
+    cmd: [...HARDENED_GIT_CONFIG_ARGS, "config", "--local", "--includes", "--list", "--null"],
+    allowNetwork: false,
+    readOnly: true,
+    timeoutMs: 15_000,
+  });
+
+  if (rawIncluded.exitCode !== 0) {
+    throw new RouteError(
+      403,
+      `Envio do token Git bloqueado: não foi possível auditar diretivas incluídas em .git/config (${(rawIncluded.stderr || "erro ao ler configuração").trim()}).`
+    );
+  }
+
+  const violations = [
+    ...inspectDangerousGitConfigEntries(rawLocal.stdout),
+    ...inspectDangerousGitConfigEntries(rawIncluded.stdout),
+  ];
+
+  if (violations.length > 0) {
+    const unique = Array.from(new Set(violations)).slice(0, 6);
+    throw new RouteError(
+      403,
+      `Envio do token Git bloqueado por segurança: diretivas perigosas detectadas em .git/config (${unique.join(", ")}). Remova configurações de proxy, sslVerify, CA customizada, insteadOf ou include.path antes de enviar credenciais.`
+    );
+  }
+
+  // Verifica também todas as push URLs efetivas do remote origin (incluindo remote.origin.pushurl)
+  const pushUrlsRes = await execInIsolatedGitContainer({
+    workDir,
+    entrypoint: ["git"],
+    cmd: [...HARDENED_GIT_CONFIG_ARGS, "remote", "get-url", "--push", "--all", "origin"],
+    allowNetwork: false,
+    readOnly: true,
+    timeoutMs: 15_000,
+  });
+
+  if (pushUrlsRes.exitCode === 0 && pushUrlsRes.stdout.trim()) {
+    const pushUrls = pushUrlsRes.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const allowedHost = options?.allowedHost?.toLowerCase();
+    const expectedNorm = normalizeComparableRemoteUrl(options?.expectedRemoteUrl);
+
+    for (const pushUrl of pushUrls) {
+      let parsed: URL;
+      try {
+        parsed = new URL(pushUrl);
+      } catch {
+        throw new RouteError(
+          403,
+          `Envio do token Git bloqueado: pushurl inválida em .git/config ("${pushUrl}").`
+        );
+      }
+      if (parsed.protocol !== "https:") {
+        throw new RouteError(
+          403,
+          `Envio do token Git bloqueado: pushurl não usa HTTPS ("${pushUrl}").`
+        );
+      }
+      if (allowedHost && parsed.host.toLowerCase() !== allowedHost) {
+        throw new RouteError(
+          403,
+          `Envio do token Git bloqueado: pushurl ("${parsed.host}") difere do host permitido ("${allowedHost}").`
+        );
+      }
+      if (expectedNorm) {
+        const pushNorm = normalizeComparableRemoteUrl(pushUrl);
+        if (pushNorm && pushNorm !== expectedNorm) {
+          throw new RouteError(
+            403,
+            `Envio do token Git bloqueado: remote.origin.pushurl ("${pushUrl}") difere da URL esperada do remote origin.`
+          );
+        }
+      }
+    }
+  }
 }
 
 function redactSecrets(text: string, secrets: string[]): string {
@@ -275,6 +509,16 @@ async function execInIsolatedGitContainer(options: {
     "GIT_CONFIG_GLOBAL=/dev/null",
     "GIT_SSH_COMMAND=/bin/false",
     "GIT_ASKPASS=",
+    "GIT_PROXY_COMMAND=",
+    "GIT_SSL_NO_VERIFY=0",
+    "GIT_SSL_CAINFO=",
+    "GIT_SSL_CAPATH=",
+    "HTTP_PROXY=",
+    "HTTPS_PROXY=",
+    "ALL_PROXY=",
+    "http_proxy=",
+    "https_proxy=",
+    "all_proxy=",
     "HOME=/tmp",
     ...(options.readOnly ? ["GIT_OPTIONAL_LOCKS=0"] : []),
     ...(options.extraEnv || []),
@@ -394,9 +638,20 @@ export async function runIsolatedGit(options: {
   allowNetwork?: boolean;
   readOnly?: boolean;
   authArgs?: string[];
+  allowedHost?: string;
+  expectedRemoteUrl?: string;
   secretsToRedact?: string[];
   timeoutMs?: number;
 }): Promise<{ stdout: string; stderr: string }> {
+  // Antes de injetar qualquer credencial/token em operação com rede, audita .git/config
+  // em um container isolado sem rede para bloquear http.proxy, sslVerify=false, insteadOf, pushurl etc.
+  if (options.authArgs && options.authArgs.length > 0) {
+    await assertGitConfigSafeForAuth(options.workDir, {
+      allowedHost: options.allowedHost,
+      expectedRemoteUrl: options.expectedRemoteUrl,
+    });
+  }
+
   const fullCmd = [
     ...HARDENED_GIT_CONFIG_ARGS,
     ...(options.authArgs || []),

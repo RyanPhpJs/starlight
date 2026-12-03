@@ -44,8 +44,8 @@ function validateSetupInput(input: {
   if (/[\s\r\n\t]/.test(input.username)) {
     return "O username não pode conter espaços.";
   }
-  if (!input.password || input.password.length < 4 || input.password.length > 128) {
-    return "A senha deve ter entre 4 e 128 caracteres.";
+  if (!input.password || input.password.length < 8 || input.password.length > 128) {
+    return "A senha deve ter entre 8 e 128 caracteres.";
   }
   if (input.confirmPassword !== undefined && input.password !== input.confirmPassword) {
     return "A confirmação de senha não confere.";

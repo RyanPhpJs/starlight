@@ -254,6 +254,7 @@ export interface IdeShellContainerInfo {
 const activeSessionWsByService = new Map<string, Set<WebSocket>>();
 let externalWsCountProvider: ((serviceId: string) => number) | null = null;
 let externalIdleCleanupHook: ((serviceId: string) => void) | null = null;
+let externalActivityCounter: ((serviceId: string) => number) | null = null;
 
 export function registerIdeExternalWsHooks(hooks: {
   getActiveCount: (serviceId: string) => number;
@@ -263,12 +264,33 @@ export function registerIdeExternalWsHooks(hooks: {
   externalIdleCleanupHook = hooks.onIdleTerminate;
 }
 
+export function setExternalIdeActivityCounter(
+  counter: ((serviceId: string) => number) | null
+): void {
+  externalActivityCounter = counter;
+}
+
+export function notifyExternalIdeActivityChanged(serviceId: string): void {
+  const session = ensureIdeSessionRecord(serviceId);
+  if (!session) return;
+  session.lastActivityAt = Date.now();
+  if (getActiveIdeWebSocketCount(serviceId) > 0) {
+    if (session.timer) {
+      clearTimeout(session.timer);
+      session.timer = null;
+    }
+  } else {
+    scheduleIdleTimer(session);
+  }
+}
+
 export function getActiveIdeWebSocketCount(serviceId: string): number {
   const termCount = activeTerminalsByService.get(serviceId)?.size || 0;
   const sessionCount = activeSessionWsByService.get(serviceId)?.size || 0;
   const lspCount = getActiveLspSessionCount(serviceId);
   const extCount = externalWsCountProvider ? externalWsCountProvider(serviceId) : 0;
-  return termCount + sessionCount + lspCount + extCount;
+  const bridgeCount = externalActivityCounter ? externalActivityCounter(serviceId) : 0;
+  return termCount + sessionCount + lspCount + extCount + bridgeCount;
 }
 
 function closeAllPresenceSessionsForService(serviceId: string, reason?: string): number {
@@ -305,6 +327,11 @@ function closeAllTerminalSessionsForService(serviceId: string, reason?: string):
 }
 
 export async function stopIdeShellContainer(serviceId: string): Promise<boolean> {
+  // Containers isolados da IDE não montam docker.sock; o desligamento do container shell é feito pelo painel.
+  if (process.env.IDE_RUNNING_IN_CONTAINER === "1") {
+    return false;
+  }
+
   let containerName: string | null = null;
   const existingState = ideSessions.get(serviceId);
   if (existingState) {
@@ -515,6 +542,11 @@ setIdeContainerEnsurer((serviceId) => ensureIdeShellContainer(serviceId));
 export async function ensureIdeShellContainer(
   serviceId: string
 ): Promise<IdeShellContainerInfo> {
+  if (process.env.IDE_RUNNING_IN_CONTAINER === "1") {
+    throw new Error(
+      "O container isolado da IDE não possui acesso ao Docker; o terminal deve ser mediado pelo painel."
+    );
+  }
   touchIdeSessionActivity(serviceId);
 
   const pending = ensuringContainers.get(serviceId);
@@ -524,19 +556,12 @@ export async function ensureIdeShellContainer(
     const spec = getAppServiceContainerSpecByServiceId(serviceId);
     const containerName = ideShellContainerName(spec.workspaceId, spec.id);
     const hostWorkDir = process.env.IDE_HOST_WORK_DIR?.trim() || spec.workDir;
-    const workspaceLspDir = path.join(spec.workspacePath, "lsp");
 
     await fsp.mkdir(spec.workDir, { recursive: true });
-    if (process.env.IDE_RUNNING_IN_CONTAINER !== "1") {
-      await fsp.mkdir(workspaceLspDir, { recursive: true });
-    }
 
-    // Quando rodando dentro de starlight-ide, LSP/Formatação/ACP rodam no container IDE;
-    // o container do terminal é apenas uma cópia limpa do container do serviço com o workDir montado.
-    const lspBinds =
-      process.env.IDE_RUNNING_IN_CONTAINER === "1"
-        ? []
-        : getIdeLspReadOnlyBinds(workspaceLspDir);
+    // O container do terminal é uma cópia limpa do container do serviço com o workDir montado;
+    // LSP/Formatação/ACP rodam no container dedicado da IDE (sem docker.sock).
+    const lspBinds: string[] = [];
     const expectedHash = computeIdeConfigHash({ ...spec, workDir: hostWorkDir }, lspBinds);
 
     const existing = await inspectContainerOptional(containerName);
@@ -966,6 +991,87 @@ async function bridgeTerminalWebSocket(
   }
 }
 
+/**
+ * Cria um handler WebSocket no processo do PAINEL para `/ws/ide/:serviceId/terminal`.
+ * O painel gerencia o container cópia do serviço via Docker e repassa apenas leitura/escrita/resize
+ * ao cliente, eliminando a necessidade de montar `docker.sock` dentro do container Starlight IDE.
+ */
+export function createPanelTerminalUpgradeHandler(): {
+  handleUpgrade: (
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    rawServiceId: string
+  ) => void;
+  close: () => void;
+} {
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+
+  const handleUpgrade = (
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    rawServiceId: string
+  ) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url || "/", "https://localhost");
+    } catch {
+      rejectUpgrade(socket, "400 Bad Request");
+      return;
+    }
+
+    const queryPath = parsedUrl.searchParams.get("path") || undefined;
+    const cols = parseInt(parsedUrl.searchParams.get("cols") || "100", 10);
+    const rows = parseInt(parsedUrl.searchParams.get("rows") || "28", 10);
+
+    let serviceId: string;
+    try {
+      const spec = getAppServiceContainerSpecByServiceId(rawServiceId);
+      serviceId = spec.id;
+    } catch {
+      rejectUpgrade(socket, "404 Not Found");
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      void bridgeTerminalWebSocket(ws, serviceId, queryPath, cols, rows);
+    });
+  };
+
+  const close = () => {
+    for (const client of wss.clients) {
+      try {
+        client.terminate();
+      } catch {
+        // ignora
+      }
+    }
+    try {
+      wss.close();
+    } catch {
+      // ignora
+    }
+  };
+
+  registerShutdownHook(async () => {
+    close();
+    const activeServiceIds = Array.from(ideSessions.keys());
+    for (const sid of activeServiceIds) {
+      const s = ideSessions.get(sid);
+      if (s?.timer) clearTimeout(s.timer);
+      closeAllTerminalSessionsForService(sid, "Painel encerrado");
+    }
+    ideSessions.clear();
+    await Promise.all(
+      activeServiceIds.map((sid) => stopIdeShellContainer(sid).catch(() => false))
+    );
+    disarmIdeWatchdog();
+  });
+
+  return { handleUpgrade, close };
+}
+
 export function attachIdeTerminalWebSocketServer(
   server: http.Server | https.Server,
   sessionMiddleware: RequestHandler
@@ -983,6 +1089,13 @@ export function attachIdeTerminalWebSocketServer(
     const termMatch = TERMINAL_WS_PATH_REGEX.exec(parsedUrl.pathname);
     const sessionMatch = !termMatch ? SESSION_WS_PATH_REGEX.exec(parsedUrl.pathname) : null;
     if (!termMatch && !sessionMatch) {
+      return;
+    }
+
+    // Dentro do container isolado da IDE (sem docker.sock), apenas o WebSocket de presença
+    // `/session` é tratado localmente; `/terminal` é atendido diretamente pelo painel.
+    if (termMatch && process.env.IDE_RUNNING_IN_CONTAINER === "1") {
+      rejectUpgrade(socket, "403 Forbidden");
       return;
     }
 

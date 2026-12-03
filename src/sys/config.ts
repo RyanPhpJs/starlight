@@ -123,12 +123,13 @@ export function loadServerConfig(): ServerConfig {
   }
 
   const port =
+    parseValidPort(process.env.PANEL_PORT) ??
+    parseValidPort(process.env.PORT) ??
     parseValidPort(panelConfig.PANEL_PORT) ??
     parseValidPort(panelConfig.port) ??
     parseValidPort(panelConfig.PORT) ??
-    parseValidPort(process.env.PORT) ??
     parseValidPort(legacyConfig.port) ??
-    8300;
+    2053;
 
   const rawKeyPath =
     panelConfig.SSL_KEY || panelConfig.sslKey || panelConfig.ssl?.key || "conf/ssl/key.pem";
@@ -196,8 +197,8 @@ export function savePanelCredentials(nextUser: string, nextPass: string): PanelC
   if (!user || user.length < 2 || user.length > 64) {
     throw new Error("O username do painel deve ter entre 2 e 64 caracteres.");
   }
-  if (!pass || pass.length < 4 || pass.length > 512) {
-    throw new Error("A senha/hash do painel deve ter entre 4 e 512 caracteres.");
+  if (!pass || pass.length < 8 || pass.length > 512) {
+    throw new Error("A senha/hash do painel deve ter entre 8 e 512 caracteres.");
   }
 
   const existing = readRawPanelConfigFile();

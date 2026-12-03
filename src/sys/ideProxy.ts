@@ -15,9 +15,65 @@ import {
 } from "./appServices";
 import { isAuthenticated, requireAuthApi, requireAuthPage } from "./auth";
 import { ROOT_DIR } from "./config";
+import { createPanelTerminalUpgradeHandler } from "./ideTerminal";
+import {
+  closeAllIdeTerminalBridges,
+  ensureIdeTerminalBridge,
+} from "./ideTerminalBridge";
 import { registerShutdownHook } from "./processManager";
 import { docker, DOCKER_SOCKET_PATH } from "./workspaces";
 import { validateWebSocketOrigin } from "./wsOrigin";
+
+const PANEL_SESSION_COOKIE_NAMES = new Set([
+  "starlight_sess_id",
+  "panel.sid",
+  "connect.sid",
+]);
+
+/**
+ * Remove cookies de sessão do painel antes de encaminhar requisições HTTP ou WebSocket
+ * aos containers isolados da IDE (Starlight IDE / Theia).
+ * - Para Starlight IDE: remove o cabeçalho Cookie completamente (não utiliza cookies).
+ * - Para Theia IDE: remove cookies do painel preservando eventuais cookies internos do Theia.
+ */
+export function filterSafeIdeCookieHeader(
+  rawCookie: string | string[] | undefined,
+  ideType: "starlight" | "theia"
+): string | undefined {
+  if (ideType === "starlight" || !rawCookie) {
+    return undefined;
+  }
+  const combined = Array.isArray(rawCookie) ? rawCookie.join("; ") : rawCookie;
+  const kept = combined
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) return false;
+      const eqIdx = part.indexOf("=");
+      const name = (eqIdx === -1 ? part : part.slice(0, eqIdx)).trim().toLowerCase();
+      if (!name) return false;
+      if (PANEL_SESSION_COOKIE_NAMES.has(name) || name.startsWith("starlight_")) {
+        return false;
+      }
+      return true;
+    });
+  return kept.length > 0 ? kept.join("; ") : undefined;
+}
+
+function filterSafeIdeSetCookieHeaders(
+  rawSetCookie: string | string[] | undefined
+): string | string[] | undefined {
+  if (!rawSetCookie) return undefined;
+  const list = Array.isArray(rawSetCookie) ? rawSetCookie : [rawSetCookie];
+  const kept = list.filter((headerVal) => {
+    const firstPart = headerVal.split(";")[0] || "";
+    const eqIdx = firstPart.indexOf("=");
+    const name = (eqIdx === -1 ? firstPart : firstPart.slice(0, eqIdx)).trim().toLowerCase();
+    return !PANEL_SESSION_COOKIE_NAMES.has(name) && !name.startsWith("starlight_");
+  });
+  if (kept.length === 0) return undefined;
+  return Array.isArray(rawSetCookie) ? kept : kept[0];
+}
 
 export const STARLIGHT_IDE_IMAGE = process.env.STARLIGHT_IDE_IMAGE?.trim() || "starlight-ide";
 export const STARLIGHT_THEIA_IMAGE =
@@ -154,6 +210,8 @@ export async function ensureIdeImageBuilt(): Promise<void> {
         "--exclude=workspaces/*",
         "--exclude=data/backups/*",
         "--exclude=data/lsp/*",
+        "--exclude=data/certs/*",
+        "--exclude=data/ide-sockets/*",
         "--exclude=public/assets/*",
         "--exclude=public/ide-assets/*",
         "--exclude=.git_token",
@@ -335,7 +393,7 @@ function computeIdeAppHash(
     themesDir: ideType === "starlight" ? themesDir : "",
     idleTimeoutMs,
     panelNetwork: STARLIGHT_PANEL_NETWORK,
-    v: 4,
+    v: 5,
   };
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 16);
 }
@@ -413,8 +471,19 @@ export async function ensureIdeAppContainer(
     if (existing) {
       const existingHash = existing.Config?.Labels?.["starlight.ideAppConfigHash"] || "";
       const existingToken = extractEnvVar(existing.Config?.Env, "IDE_INTERNAL_TOKEN");
+      const existingBridgeToken = extractEnvVar(
+        existing.Config?.Env,
+        "IDE_TERMINAL_BRIDGE_TOKEN"
+      );
 
-      if (existingHash === expectedHash && existingToken) {
+      if (
+        existingHash === expectedHash &&
+        existingToken &&
+        (ideType !== "theia" || existingBridgeToken)
+      ) {
+        if (ideType === "theia") {
+          await ensureIdeTerminalBridge(spec.id, existingBridgeToken);
+        }
         if (!existing.State?.Running) {
           await docker.getContainer(cName).start();
         }
@@ -444,23 +513,30 @@ export async function ensureIdeAppContainer(
         }
       }
 
-      // Hash mudou (ex.: trocou Starlight IDE <-> Theia IDE) ou porta não alocada: recria o container
+      // Hash mudou (ex.: trocou Starlight IDE <-> Theia IDE ou versão sem docker.sock) ou porta não alocada: recria o container
       await docker.getContainer(cName).remove({ force: true }).catch(() => {});
     }
 
     const internalToken = crypto.randomBytes(32).toString("hex");
-    const dockerSocket = DOCKER_SOCKET_PATH;
     const containerWorkDir = spec.containerWorkDir || "/home/container";
     const containerDefaultLspDir = "/opt/starlight-lsp/default";
     const containerWorkspaceLspDir = "/opt/starlight-lsp/workspace";
     const containerThemesDir = "/opt/starlight-ide/data/ide-themes";
     const containerThemesStoreFile = `${containerThemesDir}/ide-themes.json`;
 
+    // NUNCA monta /var/run/docker.sock dentro dos containers das IDEs.
+    // - Starlight IDE: o terminal WebSocket (/ws/ide/:serviceId/terminal) é atendido diretamente pelo painel.
+    // - Theia IDE: recebe apenas um Unix socket dedicado de leitura/escrita PTY mediado pelo painel.
+    const theiaBridge =
+      ideType === "theia" ? await ensureIdeTerminalBridge(spec.id) : null;
+
     const binds =
       ideType === "theia"
-        ? [`${dockerSocket}:/var/run/docker.sock`, `${spec.workDir}:${containerWorkDir}`]
+        ? [
+            `${theiaBridge!.hostSocketDir}:${theiaBridge!.containerSocketDir}`,
+            `${spec.workDir}:${containerWorkDir}`,
+          ]
         : [
-            `${dockerSocket}:/var/run/docker.sock`,
             `${spec.workDir}:${containerWorkDir}`,
             `${workspaceLspDir}:${containerWorkspaceLspDir}`,
             `${defaultLspDir}:${containerDefaultLspDir}:ro`,
@@ -488,8 +564,13 @@ export async function ensureIdeAppContainer(
       "IDE_RUNNING_IN_CONTAINER=1",
       `IDE_PORT=${IDE_INTERNAL_PORT}`,
       `IDE_INTERNAL_TOKEN=${internalToken}`,
-      `IDE_HOST_WORK_DIR=${spec.workDir}`,
       `IDE_SERVICE_SPEC_JSON=${JSON.stringify(containerSpec)}`,
+      ...(ideType === "theia" && theiaBridge
+        ? [
+            `IDE_TERMINAL_BRIDGE_SOCK=${theiaBridge.containerSocketPath}`,
+            `IDE_TERMINAL_BRIDGE_TOKEN=${theiaBridge.token}`,
+          ]
+        : []),
       ...(ideType === "starlight"
         ? [
             `IDE_DEFAULT_LSP_DIR=${containerDefaultLspDir}`,
@@ -596,6 +677,7 @@ export async function ensureIdeAppContainer(
 export async function stopAllIdeContainers(): Promise<void> {
   disarmProxyWatchdog();
   activeTargets.clear();
+  await closeAllIdeTerminalBridges().catch(() => {});
   try {
     const running = await docker.listContainers({
       filters: {
@@ -655,6 +737,12 @@ async function proxyHttpRequest(
 
   const headers: Record<string, string | string[] | undefined> = { ...req.headers };
   delete headers["connection"];
+  delete headers["cookie"];
+  delete headers["authorization"];
+  const safeCookie = filterSafeIdeCookieHeader(req.headers["cookie"], target.ideType);
+  if (safeCookie) {
+    headers["cookie"] = safeCookie;
+  }
   headers["host"] = `${target.upstreamHost}:${target.upstreamPort}`;
   headers["x-starlight-ide-token"] = target.internalToken;
   headers["x-starlight-ide-user"] = String(req.session?.user || "admin");
@@ -671,9 +759,17 @@ async function proxyHttpRequest(
       (upstreamRes) => {
         res.status(upstreamRes.statusCode || 502);
         for (const [k, v] of Object.entries(upstreamRes.headers)) {
-          if (v !== undefined && k.toLowerCase() !== "transfer-encoding") {
-            res.setHeader(k, v);
+          if (v === undefined) continue;
+          const lowerK = k.toLowerCase();
+          if (lowerK === "transfer-encoding") continue;
+          if (lowerK === "set-cookie") {
+            const safeSetCookie = filterSafeIdeSetCookieHeaders(v);
+            if (safeSetCookie) {
+              res.setHeader(k, safeSetCookie);
+            }
+            continue;
           }
+          res.setHeader(k, v);
         }
         upstreamRes.pipe(res);
         upstreamRes.on("end", () => resolve());
@@ -751,13 +847,20 @@ export function mountIdeHttpProxy(app: ExpressApp): void {
   });
 }
 
+const PANEL_TERMINAL_WS_REGEX = /^\/ws\/ide\/([^/?#]+)\/terminal$/i;
+
 /**
  * Monta o proxy WebSocket autenticado (/ws/ide/:serviceId/*) no servidor HTTPS do painel.
+ * - `/ws/ide/:serviceId/terminal` é atendido DIRETAMENTE pelo painel (sem montar docker.sock na IDE).
+ * - Os demais WebSockets são encaminhados ao container da IDE com cookies de sessão do painel removidos.
  */
 export function attachIdeWebSocketProxy(
   server: http.Server | https.Server,
   sessionMiddleware: RequestHandler
 ): void {
+  const panelTerminalHandler = createPanelTerminalUpgradeHandler();
+  server.on("close", () => panelTerminalHandler.close());
+
   server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     const rawUrl = req.url || "";
     if (!rawUrl.startsWith("/ws/ide/") && !rawUrl.startsWith("/ide/")) {
@@ -774,6 +877,13 @@ export function attachIdeWebSocketProxy(
     if (!originCheck.ok) {
       writeWsReject(socket, 403, "Forbidden: invalid WebSocket Origin");
       return;
+    }
+
+    let pathname = rawUrl;
+    try {
+      pathname = new URL(rawUrl, "https://localhost").pathname;
+    } catch {
+      pathname = rawUrl.split("?")[0];
     }
 
     const originalHost = Array.isArray(req.headers.host)
@@ -793,10 +903,18 @@ export function attachIdeWebSocketProxy(
         return;
       }
 
+      // Terminal da Starlight IDE: gerenciado diretamente no processo do painel (apenas I/O via WS)
+      if (PANEL_TERMINAL_WS_REGEX.test(pathname)) {
+        panelTerminalHandler.handleUpgrade(req, socket, head, serviceId);
+        return;
+      }
+
       const user = String((req as any).session?.user || "admin");
 
       void ensureIdeAppContainer(serviceId)
         .then((target) => {
+          const safeCookie = filterSafeIdeCookieHeader(req.headers["cookie"], target.ideType);
+
           const upstream = net.connect(target.upstreamPort, target.upstreamHost, () => {
             const lines: string[] = [`${req.method || "GET"} ${rawUrl} HTTP/1.1`];
             const rawHeaders = req.rawHeaders || [];
@@ -806,6 +924,8 @@ export function attachIdeWebSocketProxy(
               const lower = name.toLowerCase();
               if (
                 lower === "host" ||
+                lower === "cookie" ||
+                lower === "authorization" ||
                 lower === "x-forwarded-host" ||
                 lower === "x-forwarded-proto" ||
                 lower === "x-starlight-ide-token" ||
@@ -814,6 +934,9 @@ export function attachIdeWebSocketProxy(
                 continue;
               }
               lines.push(`${name}: ${value}`);
+            }
+            if (safeCookie) {
+              lines.push(`Cookie: ${safeCookie}`);
             }
             lines.push(`Host: ${target.upstreamHost}:${target.upstreamPort}`);
             if (originalHost) {

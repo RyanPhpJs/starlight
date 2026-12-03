@@ -24,6 +24,10 @@ data/lsp/*
 !data/lsp/.CLEAN.txt
 data/ide-themes/*
 !data/ide-themes/.CLEAN.txt
+data/certs/*
+!data/certs/.CLEAN.txt
+data/ide-sockets/*
+!data/ide-sockets/.CLEAN.txt
 public/assets/*
 !public/assets/.CLEAN.txt
 public/ide-assets/*

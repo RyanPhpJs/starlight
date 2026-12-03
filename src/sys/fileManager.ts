@@ -328,19 +328,317 @@ export function resolveSafeServicePath(
   return { fullPath, relativePath, displayPath, displayRoot };
 }
 
-async function readDirectoryEntriesFast(
-  fullDirPath: string,
+// =============================
+// ABERTURA SEGURA SEM TOCTOU (O_NOFOLLOW + /proc/self/fd)
+// =============================
+
+const FD_O_RDONLY = fs.constants.O_RDONLY;
+const FD_O_WRONLY = fs.constants.O_WRONLY;
+const FD_O_CREAT = fs.constants.O_CREAT;
+const FD_O_EXCL = fs.constants.O_EXCL;
+const FD_O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+const FD_O_DIRECTORY = fs.constants.O_DIRECTORY ?? 0;
+
+function fdPath(fd: number, child?: string): string {
+  return child ? `/proc/self/fd/${fd}/${child}` : `/proc/self/fd/${fd}`;
+}
+
+async function verifyOpenHandleInsideRoot(
+  fh: fsp.FileHandle,
+  realRoot: string
+): Promise<string> {
+  const realOpened = await fsp.realpath(fdPath(fh.fd));
+  assertRealPathAllowed(realOpened, realRoot);
+  return realOpened;
+}
+
+/**
+ * Percorre segmento por segmento abrindo cada diretório com O_DIRECTORY | O_NOFOLLOW
+ * via `/proc/self/fd/<parentFd>/<segment>` (equivalente a `openat`), verificando o caminho
+ * real do descritor aberto a cada salto. Elimina a janela TOCTOU de troca de pasta por symlink.
+ */
+async function openSafeDirHandle(
+  realRoot: string,
+  segments: string[],
+  options?: { createMissing?: boolean; depth?: number }
+): Promise<fsp.FileHandle> {
+  const depth = options?.depth ?? 0;
+  if (depth > MAX_SYMLINK_HOPS) {
+    throw new RouteError(400, "Loop de link simbólico detectado.");
+  }
+
+  let curFh = await fsp.open(realRoot, FD_O_RDONLY | FD_O_DIRECTORY | FD_O_NOFOLLOW);
+  try {
+    let curReal = await verifyOpenHandleInsideRoot(curFh, realRoot);
+
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!seg || seg === "." || seg === ".." || seg.includes("/") || seg.includes("\0")) {
+        throw new RouteError(400, "Segmento de caminho inválido.");
+      }
+      if (curReal === realRoot && HIDDEN_INTERNAL_ROOT_ENTRIES.has(seg)) {
+        throw new RouteError(403, "Pasta interna protegida do sistema.");
+      }
+
+      if (options?.createMissing) {
+        try {
+          await fsp.mkdir(fdPath(curFh.fd, seg), 0o755);
+        } catch (err: any) {
+          if (err?.code !== "EEXIST") {
+            throw err;
+          }
+        }
+      }
+
+      let nextFh: fsp.FileHandle;
+      try {
+        nextFh = await fsp.open(
+          fdPath(curFh.fd, seg),
+          FD_O_RDONLY | FD_O_DIRECTORY | FD_O_NOFOLLOW
+        );
+      } catch (err: any) {
+        // No Linux, O_DIRECTORY | O_NOFOLLOW sobre um symlink pode retornar ENOTDIR em vez de ELOOP
+        let isSymlinkErr = err?.code === "ELOOP";
+        if (!isSymlinkErr && err?.code === "ENOTDIR") {
+          const st = await fsp.lstat(fdPath(curFh.fd, seg)).catch(() => null);
+          if (st?.isSymbolicLink()) {
+            isSymlinkErr = true;
+          }
+        }
+        if (isSymlinkErr) {
+          if (options?.createMissing) {
+            throw new RouteError(
+              403,
+              "Escrita através de link simbólico de diretório não é permitida."
+            );
+          }
+          // Em leitura, só permite symlink se apontar estritamente para dentro de realRoot
+          const linkTarget = await fsp.readlink(fdPath(curFh.fd, seg));
+          const resolvedTarget = path.resolve(curReal, linkTarget);
+          assertRealPathAllowed(resolvedTarget, realRoot);
+          const relTarget = path.relative(realRoot, resolvedTarget);
+          const targetSegs = relTarget
+            ? relTarget.split(path.sep).filter((s) => s.length > 0 && s !== ".")
+            : [];
+          const remainingSegs = segments.slice(i + 1);
+          await curFh.close();
+          return openSafeDirHandle(realRoot, [...targetSegs, ...remainingSegs], {
+            createMissing: false,
+            depth: depth + 1,
+          });
+        }
+        if (err?.code === "ENOENT") {
+          throw new RouteError(404, "Diretório não encontrado.");
+        }
+        if (err?.code === "ENOTDIR") {
+          throw new RouteError(400, "O caminho informado não é um diretório.");
+        }
+        throw err;
+      }
+
+      try {
+        curReal = await verifyOpenHandleInsideRoot(nextFh, realRoot);
+      } catch (verifyErr) {
+        await nextFh.close().catch(() => {});
+        throw verifyErr;
+      }
+
+      await curFh.close();
+      curFh = nextFh;
+    }
+
+    return curFh;
+  } catch (err) {
+    await curFh.close().catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Abre um arquivo de serviço para leitura com O_NOFOLLOW sobre o descritor já validado
+ * da pasta pai (`/proc/self/fd/<dirFd>/<fileName>`) e revalida `/proc/self/fd/<fileFd>`
+ * antes de retornar o FileHandle — fechando completamente a brecha TOCTOU.
+ */
+export async function openSafeServiceFileForRead(
+  service: Pick<AppServiceFastMeta, "workDir" | "containerWorkDir">,
+  rawFilePath: string,
+  depth: number = 0
+): Promise<{
+  fh: fsp.FileHandle;
+  stat: fs.Stats;
+  name: string;
+  relativePath: string;
+  displayPath: string;
+}> {
+  if (depth > MAX_SYMLINK_HOPS) {
+    throw new RouteError(400, "Loop de link simbólico detectado.");
+  }
+
+  const displayRoot = service.containerWorkDir || DEFAULT_CONTAINER_WORKDIR;
+  const rootDir = path.resolve(service.workDir);
+  const relativePath = normalizeRelativeInput(rawFilePath, displayRoot);
+  if (!relativePath) {
+    throw new RouteError(404, "Arquivo não encontrado.");
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = await fsp.realpath(rootDir);
+  } catch {
+    throw new RouteError(404, "Arquivo não encontrado.");
+  }
+
+  const segments = relativePath.split("/").filter(Boolean);
+  const fileName = segments.pop()!;
+  const dirFh = await openSafeDirHandle(realRoot, segments);
+
+  try {
+    const dirReal = await verifyOpenHandleInsideRoot(dirFh, realRoot);
+    if (dirReal === realRoot && HIDDEN_INTERNAL_ROOT_ENTRIES.has(fileName)) {
+      throw new RouteError(403, "Pasta interna protegida do sistema.");
+    }
+
+    let fh: fsp.FileHandle;
+    try {
+      fh = await fsp.open(fdPath(dirFh.fd, fileName), FD_O_RDONLY | FD_O_NOFOLLOW);
+    } catch (err: any) {
+      if (err?.code === "ELOOP") {
+        // Só segue symlink de arquivo se o destino real estiver estritamente dentro de realRoot
+        const linkTarget = await fsp.readlink(fdPath(dirFh.fd, fileName));
+        const resolvedTarget = path.resolve(dirReal, linkTarget);
+        assertRealPathAllowed(resolvedTarget, realRoot);
+        const relTarget = path.relative(realRoot, resolvedTarget).split(path.sep).join("/");
+        if (!relTarget || relTarget.startsWith("..")) {
+          throw new RouteError(403, "Acesso fora do workdir do serviço não é permitido.");
+        }
+        return openSafeServiceFileForRead(service, relTarget, depth + 1);
+      }
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        throw new RouteError(404, "Arquivo não encontrado.");
+      }
+      throw err;
+    }
+
+    try {
+      await verifyOpenHandleInsideRoot(fh, realRoot);
+      const stat = await fh.stat();
+      if (stat.isDirectory()) {
+        throw new RouteError(400, "O caminho informado é um diretório.");
+      }
+      if (!stat.isFile()) {
+        throw new RouteError(400, "O caminho informado não é um arquivo regular.");
+      }
+      return {
+        fh,
+        stat,
+        name: fileName,
+        relativePath,
+        displayPath: path.posix.join(displayRoot, relativePath),
+      };
+    } catch (err) {
+      await fh.close().catch(() => {});
+      throw err;
+    }
+  } finally {
+    await dirFh.close().catch(() => {});
+  }
+}
+
+/**
+ * Abre um arquivo de serviço para escrita SEM O_TRUNC antes da validação e com O_NOFOLLOW
+ * sobre o descritor validado da pasta pai. Somente após confirmar que o descritor aberto
+ * reside dentro de `realRoot` o arquivo é truncado para escrita.
+ */
+export async function openSafeServiceFileForWrite(
+  service: Pick<AppServiceFastMeta, "workDir" | "containerWorkDir">,
+  rawFilePath: string,
+  options?: { createParents?: boolean; exclusive?: boolean }
+): Promise<{
+  fh: fsp.FileHandle;
+  relativePath: string;
+  displayPath: string;
+}> {
+  const displayRoot = service.containerWorkDir || DEFAULT_CONTAINER_WORKDIR;
+  const rootDir = path.resolve(service.workDir);
+  const relativePath = normalizeRelativeInput(rawFilePath, displayRoot);
+  if (!relativePath) {
+    throw new RouteError(400, "Informe o caminho do arquivo.");
+  }
+
+  await fsp.mkdir(rootDir, { recursive: true });
+  const realRoot = await fsp.realpath(rootDir);
+
+  const segments = relativePath.split("/").filter(Boolean);
+  const fileName = validateSafeBaseName(segments.pop() || "");
+  const dirFh = await openSafeDirHandle(realRoot, segments, {
+    createMissing: Boolean(options?.createParents),
+  });
+
+  try {
+    const dirReal = await verifyOpenHandleInsideRoot(dirFh, realRoot);
+    if (dirReal === realRoot && HIDDEN_INTERNAL_ROOT_ENTRIES.has(fileName)) {
+      throw new RouteError(403, "Pasta interna protegida do sistema.");
+    }
+
+    const flags =
+      FD_O_WRONLY |
+      FD_O_CREAT |
+      (options?.exclusive ? FD_O_EXCL : 0) |
+      FD_O_NOFOLLOW;
+
+    let fh: fsp.FileHandle;
+    try {
+      fh = await fsp.open(fdPath(dirFh.fd, fileName), flags, 0o644);
+    } catch (err: any) {
+      if (err?.code === "ELOOP") {
+        throw new RouteError(403, "Escrita através de link simbólico não é permitida.");
+      }
+      if (err?.code === "EEXIST" && options?.exclusive) {
+        throw new RouteError(409, `Já existe um arquivo ou pasta chamado "${fileName}".`);
+      }
+      if (err?.code === "EISDIR") {
+        throw new RouteError(400, "Não é possível sobrescrever um diretório.");
+      }
+      throw err;
+    }
+
+    try {
+      await verifyOpenHandleInsideRoot(fh, realRoot);
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        throw new RouteError(400, "O destino não é um arquivo regular.");
+      }
+      if (!options?.exclusive) {
+        await fh.truncate(0);
+      }
+      return {
+        fh,
+        relativePath,
+        displayPath: path.posix.join(displayRoot, relativePath),
+      };
+    } catch (err) {
+      await fh.close().catch(() => {});
+      throw err;
+    }
+  } finally {
+    await dirFh.close().catch(() => {});
+  }
+}
+
+async function readDirectoryEntriesFromHandle(
+  dirFh: fsp.FileHandle,
   relativeDirPath: string,
   displayRoot: string
 ): Promise<FileManagerEntry[]> {
-  const dirents = await fsp.readdir(fullDirPath, { withFileTypes: true });
+  const procDir = fdPath(dirFh.fd);
+  const dirents = await fsp.readdir(procDir, { withFileTypes: true });
   const visible = dirents.filter(
     (d) => !(relativeDirPath === "" && HIDDEN_INTERNAL_ROOT_ENTRIES.has(d.name))
   );
 
   const settled = await Promise.all(
     visible.map(async (d): Promise<FileManagerEntry | null> => {
-      const itemFull = path.join(fullDirPath, d.name);
+      const itemFull = fdPath(dirFh.fd, d.name);
       let stat: fs.Stats;
       try {
         stat = await fsp.lstat(itemFull);
@@ -393,67 +691,72 @@ export async function resolveIdeServiceContext(
   const service = findAppServiceFastMetaByServiceId(serviceId);
   const rootDir = path.resolve(service.workDir);
   await fsp.mkdir(rootDir, { recursive: true });
+  const realRoot = await fsp.realpath(rootDir);
 
   const resolved = resolveSafeServicePath(service, rawPath);
+  const segs = resolved.relativePath ? resolved.relativePath.split("/").filter(Boolean) : [];
 
-  let stat: fs.Stats;
+  // Tenta abrir diretamente como diretório seguro sem TOCTOU
   try {
-    stat = await fsp.stat(resolved.fullPath);
-  } catch (_err) {
-    throw new RouteError(
-      404,
-      `Pasta "${resolved.displayPath}" não encontrada no workdir do serviço.`
-    );
+    const dirFh = await openSafeDirHandle(realRoot, segs);
+    try {
+      const initialEntries = await readDirectoryEntriesFromHandle(
+        dirFh,
+        resolved.relativePath,
+        resolved.displayRoot
+      );
+      return {
+        ...service,
+        idePath: {
+          requestedPath: (rawPath || "").trim(),
+          relativePath: resolved.relativePath,
+          containerPath: resolved.displayPath,
+          displayRoot: resolved.displayRoot,
+          autoOpenFile: null,
+        },
+        initialEntries,
+      };
+    } finally {
+      await dirFh.close().catch(() => {});
+    }
+  } catch (err: any) {
+    if (!(err instanceof RouteError) || err.status !== 400) {
+      throw err;
+    }
   }
 
-  // Garante que o caminho já transformado para o host (incluindo symlinks) permaneça dentro do workDir
-  const realRoot = await fsp.realpath(rootDir);
-  const realTarget = await fsp.realpath(resolved.fullPath);
-  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
-    throw new RouteError(403, "Acesso fora do workdir do serviço não é permitido.");
-  }
+  // O path aponta para um arquivo: valida o arquivo sem TOCTOU e abre a pasta pai
+  const openedFile = await openSafeServiceFileForRead(service, resolved.relativePath);
+  await openedFile.fh.close().catch(() => {});
 
-  if (stat.isDirectory()) {
-    const initialEntries = await readDirectoryEntriesFast(
-      resolved.fullPath,
-      resolved.relativePath,
+  const parentRel = resolved.relativePath.includes("/")
+    ? resolved.relativePath.slice(0, resolved.relativePath.lastIndexOf("/"))
+    : "";
+  const parentSegs = parentRel ? parentRel.split("/").filter(Boolean) : [];
+  const parentDisplay = parentRel
+    ? path.posix.join(resolved.displayRoot, parentRel)
+    : resolved.displayRoot;
+  const parentDirFh = await openSafeDirHandle(realRoot, parentSegs);
+  try {
+    const initialEntries = await readDirectoryEntriesFromHandle(
+      parentDirFh,
+      parentRel,
       resolved.displayRoot
     );
     return {
       ...service,
       idePath: {
         requestedPath: (rawPath || "").trim(),
-        relativePath: resolved.relativePath,
-        containerPath: resolved.displayPath,
+        relativePath: parentRel,
+        containerPath: parentDisplay,
         displayRoot: resolved.displayRoot,
-        autoOpenFile: null,
+        autoOpenFile: resolved.relativePath,
       },
       initialEntries,
     };
+  } finally {
+    await parentDirFh.close().catch(() => {});
   }
-
-  // Se o query path apontar para um arquivo, abre na pasta pai e marca o arquivo para abertura automática
-  const parentRel = resolved.relativePath.includes("/")
-    ? resolved.relativePath.slice(0, resolved.relativePath.lastIndexOf("/"))
-    : "";
-  const parentResolved = resolveSafeServicePath(service, parentRel);
-  const initialEntries = await readDirectoryEntriesFast(
-    parentResolved.fullPath,
-    parentResolved.relativePath,
-    parentResolved.displayRoot
-  );
-
-  return {
-    ...service,
-    idePath: {
-      requestedPath: (rawPath || "").trim(),
-      relativePath: parentResolved.relativePath,
-      containerPath: parentResolved.displayPath,
-      displayRoot: parentResolved.displayRoot,
-      autoOpenFile: resolved.relativePath,
-    },
-    initialEntries,
-  };
 }
 
 function validateSafeBaseName(rawName: string): string {
@@ -518,54 +821,117 @@ interface ZipSourceEntry {
   isDirectory: boolean;
 }
 
-async function collectZipEntriesRecursive(
-  diskPath: string,
+async function collectZipEntriesFromDirHandle(
+  parentFh: fsp.FileHandle,
+  entryName: string,
+  realRoot: string,
   zipBaseName: string,
   out: ZipSourceEntry[],
   sizeTracker: { totalBytes: number },
   maxTotalBytes: number
 ): Promise<void> {
-  const stat = await fsp.lstat(diskPath);
+  const entryProcPath = fdPath(parentFh.fd, entryName);
+  let stat: fs.Stats;
+  try {
+    stat = await fsp.lstat(entryProcPath);
+  } catch {
+    return;
+  }
   if (stat.isSymbolicLink()) return;
 
   if (stat.isDirectory()) {
-    const dirZipPath = zipBaseName.endsWith("/") ? zipBaseName : zipBaseName + "/";
-    out.push({
-      zipPath: dirZipPath,
-      data: Buffer.alloc(0),
-      mtime: stat.mtime,
-      isDirectory: true,
-    });
+    let subFh: fsp.FileHandle;
+    try {
+      subFh = await fsp.open(entryProcPath, FD_O_RDONLY | FD_O_DIRECTORY | FD_O_NOFOLLOW);
+    } catch {
+      return;
+    }
+    try {
+      await verifyOpenHandleInsideRoot(subFh, realRoot);
+      const dirStat = await subFh.stat();
+      const dirZipPath = zipBaseName.endsWith("/") ? zipBaseName : zipBaseName + "/";
+      out.push({
+        zipPath: dirZipPath,
+        data: Buffer.alloc(0),
+        mtime: dirStat.mtime,
+        isDirectory: true,
+      });
 
-    const children = await fsp.readdir(diskPath);
-    for (const child of children) {
-      if (HIDDEN_INTERNAL_ROOT_ENTRIES.has(child)) continue;
-      await collectZipEntriesRecursive(
-        path.join(diskPath, child),
-        dirZipPath + child,
-        out,
-        sizeTracker,
-        maxTotalBytes
-      );
+      const children = await fsp.readdir(fdPath(subFh.fd));
+      for (const child of children) {
+        if (HIDDEN_INTERNAL_ROOT_ENTRIES.has(child)) continue;
+        await collectZipEntriesFromDirHandle(
+          subFh,
+          child,
+          realRoot,
+          dirZipPath + child,
+          out,
+          sizeTracker,
+          maxTotalBytes
+        );
+      }
+    } finally {
+      await subFh.close().catch(() => {});
     }
     return;
   }
 
   if (stat.isFile()) {
-    sizeTracker.totalBytes += stat.size;
-    if (sizeTracker.totalBytes > maxTotalBytes) {
-      throw new RouteError(
-        413,
-        `Tamanho total dos arquivos excede o limite de ${Math.floor(maxTotalBytes / (1024 * 1024))}MB para compactação ZIP.`
-      );
+    let fileFh: fsp.FileHandle;
+    try {
+      fileFh = await fsp.open(entryProcPath, FD_O_RDONLY | FD_O_NOFOLLOW);
+    } catch {
+      return;
     }
-    const data = await fsp.readFile(diskPath);
-    out.push({
-      zipPath: zipBaseName,
-      data,
-      mtime: stat.mtime,
-      isDirectory: false,
-    });
+    try {
+      await verifyOpenHandleInsideRoot(fileFh, realRoot);
+      const fileStat = await fileFh.stat();
+      if (!fileStat.isFile()) return;
+      sizeTracker.totalBytes += fileStat.size;
+      if (sizeTracker.totalBytes > maxTotalBytes) {
+        throw new RouteError(
+          413,
+          `Tamanho total dos arquivos excede o limite de ${Math.floor(maxTotalBytes / (1024 * 1024))}MB para compactação ZIP.`
+        );
+      }
+      const data = await fileFh.readFile();
+      out.push({
+        zipPath: zipBaseName,
+        data,
+        mtime: fileStat.mtime,
+        isDirectory: false,
+      });
+    } finally {
+      await fileFh.close().catch(() => {});
+    }
+  }
+}
+
+async function collectZipEntriesSafe(
+  service: Pick<AppServiceFastMeta, "workDir" | "containerWorkDir">,
+  relativePath: string,
+  out: ZipSourceEntry[],
+  sizeTracker: { totalBytes: number },
+  maxTotalBytes: number
+): Promise<void> {
+  if (!relativePath) return;
+  const realRoot = await fsp.realpath(path.resolve(service.workDir));
+  const segs = relativePath.split("/").filter(Boolean);
+  const name = segs.pop();
+  if (!name) return;
+  const parentFh = await openSafeDirHandle(realRoot, segs);
+  try {
+    await collectZipEntriesFromDirHandle(
+      parentFh,
+      name,
+      realRoot,
+      name,
+      out,
+      sizeTracker,
+      maxTotalBytes
+    );
+  } finally {
+    await parentFh.close().catch(() => {});
   }
 }
 
@@ -649,33 +1015,32 @@ export async function listServiceFiles(
   rawDirPath?: string
 ): Promise<FileListResult> {
   const service = getAppServiceFastMeta(workspaceId, serviceId);
-  await fsp.mkdir(service.workDir, { recursive: true });
+  const rootDir = path.resolve(service.workDir);
+  await fsp.mkdir(rootDir, { recursive: true });
+  const realRoot = await fsp.realpath(rootDir);
 
   const resolved = resolveSafeServicePath(service, rawDirPath);
-  let dirStat: fs.Stats;
+  const segs = resolved.relativePath ? resolved.relativePath.split("/").filter(Boolean) : [];
+  const dirFh = await openSafeDirHandle(realRoot, segs);
+
   try {
-    dirStat = await fsp.stat(resolved.fullPath);
-  } catch {
-    throw new RouteError(404, `Diretório não encontrado: ${resolved.displayPath}`);
-  }
-  if (!dirStat.isDirectory()) {
-    throw new RouteError(400, "O caminho informado não é um diretório.");
-  }
+    const entries = await readDirectoryEntriesFromHandle(
+      dirFh,
+      resolved.relativePath,
+      resolved.displayRoot
+    );
 
-  const entries = await readDirectoryEntriesFast(
-    resolved.fullPath,
-    resolved.relativePath,
-    resolved.displayRoot
-  );
-
-  return {
-    serviceId: service.id,
-    serviceName: service.name,
-    displayRoot: resolved.displayRoot,
-    currentRelativePath: resolved.relativePath,
-    currentDisplayPath: resolved.displayPath,
-    entries,
-  };
+    return {
+      serviceId: service.id,
+      serviceName: service.name,
+      displayRoot: resolved.displayRoot,
+      currentRelativePath: resolved.relativePath,
+      currentDisplayPath: resolved.displayPath,
+      entries,
+    };
+  } finally {
+    await dirFh.close().catch(() => {});
+  }
 }
 
 export async function readServiceTextFile(
@@ -690,34 +1055,27 @@ export async function readServiceTextFile(
   content: string;
 }> {
   const service = getAppServiceFastMeta(workspaceId, serviceId);
-  const resolved = resolveSafeServicePath(service, rawFilePath);
+  const opened = await openSafeServiceFileForRead(service, rawFilePath);
 
-  if (!resolved.relativePath) {
-    throw new RouteError(404, "Arquivo não encontrado.");
-  }
-
-  let stat: fs.Stats;
   try {
-    stat = await fsp.stat(resolved.fullPath);
-  } catch {
-    throw new RouteError(404, "Arquivo não encontrado.");
-  }
+    if (opened.stat.size > 2 * 1024 * 1024) {
+      throw new RouteError(
+        413,
+        "Arquivo muito grande para exibição simples (limite 2MB). Use Download."
+      );
+    }
 
-  if (stat.isDirectory()) {
-    throw new RouteError(400, "Não é possível ler conteúdo de texto de uma pasta.");
+    const content = await opened.fh.readFile("utf8");
+    return {
+      name: opened.name,
+      relativePath: opened.relativePath,
+      displayPath: opened.displayPath,
+      size: opened.stat.size,
+      content,
+    };
+  } finally {
+    await opened.fh.close().catch(() => {});
   }
-  if (stat.size > 2 * 1024 * 1024) {
-    throw new RouteError(413, "Arquivo muito grande para exibição simples (limite 2MB). Use Download.");
-  }
-
-  const content = await fsp.readFile(resolved.fullPath, "utf8");
-  return {
-    name: path.basename(resolved.fullPath),
-    relativePath: resolved.relativePath,
-    displayPath: resolved.displayPath,
-    size: stat.size,
-    content,
-  };
 }
 
 export async function writeServiceTextFile(
@@ -727,21 +1085,22 @@ export async function writeServiceTextFile(
   content: string
 ): Promise<{ relativePath: string; displayPath: string; size: number }> {
   const service = getAppServiceFastMeta(workspaceId, serviceId);
-  const resolved = resolveSafeServicePath(service, rawFilePath);
+  const opened = await openSafeServiceFileForWrite(service, rawFilePath, {
+    createParents: true,
+  });
 
-  if (!resolved.relativePath) {
-    throw new RouteError(400, "Informe o caminho do arquivo.");
+  try {
+    await opened.fh.writeFile(content, "utf8");
+    const stat = await opened.fh.stat();
+
+    return {
+      relativePath: opened.relativePath,
+      displayPath: opened.displayPath,
+      size: stat.size,
+    };
+  } finally {
+    await opened.fh.close().catch(() => {});
   }
-
-  await fsp.mkdir(path.dirname(resolved.fullPath), { recursive: true });
-  await fsp.writeFile(resolved.fullPath, content, "utf8");
-  const stat = await fsp.stat(resolved.fullPath);
-
-  return {
-    relativePath: resolved.relativePath,
-    displayPath: resolved.displayPath,
-    size: stat.size,
-  };
 }
 
 export const SAFE_RAW_FILE_CSP =
@@ -805,31 +1164,50 @@ export function applySafeRawFileHeaders(
   res.setHeader("Cache-Control", "no-store");
 }
 
+export async function openRawServiceFile(
+  workspaceId: string,
+  serviceId: string,
+  rawFilePath: string
+): Promise<{ fh: fsp.FileHandle; stat: fs.Stats; name: string }> {
+  const service = getAppServiceFastMeta(workspaceId, serviceId);
+  const opened = await openSafeServiceFileForRead(service, rawFilePath);
+  return {
+    fh: opened.fh,
+    stat: opened.stat,
+    name: opened.name,
+  };
+}
+
 export async function resolveRawServiceFile(
   workspaceId: string,
   serviceId: string,
   rawFilePath: string
 ): Promise<{ fullPath: string; name: string }> {
   const service = getAppServiceFastMeta(workspaceId, serviceId);
-  const resolved = resolveSafeServicePath(service, rawFilePath);
-
-  if (!resolved.relativePath) {
-    throw new RouteError(404, "Arquivo não encontrado.");
-  }
-  let stat: fs.Stats;
+  const opened = await openSafeServiceFileForRead(service, rawFilePath);
   try {
-    stat = await fsp.stat(resolved.fullPath);
-  } catch {
-    throw new RouteError(404, "Arquivo não encontrado.");
+    const realPath = await fsp.realpath(fdPath(opened.fh.fd));
+    return {
+      fullPath: realPath,
+      name: opened.name,
+    };
+  } finally {
+    await opened.fh.close().catch(() => {});
   }
-  if (stat.isDirectory()) {
-    throw new RouteError(400, "O caminho informado é um diretório.");
-  }
+}
 
-  return {
-    fullPath: resolved.fullPath,
-    name: path.basename(resolved.fullPath),
-  };
+export async function openUploadDestinationHandle(
+  workspaceId: string,
+  serviceId: string,
+  rawDirPath: string | undefined,
+  rawFileName: string
+): Promise<{ fh: fsp.FileHandle; relativePath: string; displayPath: string }> {
+  const service = getAppServiceFastMeta(workspaceId, serviceId);
+  const safeName = validateSafeBaseName(rawFileName);
+  const displayRoot = service.containerWorkDir || DEFAULT_CONTAINER_WORKDIR;
+  const dirRel = normalizeRelativeInput(rawDirPath, displayRoot);
+  const targetRel = dirRel ? path.posix.join(dirRel, safeName) : safeName;
+  return openSafeServiceFileForWrite(service, targetRel, { createParents: true });
 }
 
 export async function resolveUploadDestination(
@@ -888,12 +1266,15 @@ export async function runServiceFileAction(
     const targetRel = parent.relativePath
       ? path.posix.join(parent.relativePath, folderName)
       : folderName;
-    const target = resolveSafeServicePath(service, targetRel);
-    await fsp.mkdir(target.fullPath, { recursive: true });
+    const realRoot = await fsp.realpath(path.resolve(service.workDir));
+    const dirFh = await openSafeDirHandle(realRoot, targetRel.split("/").filter(Boolean), {
+      createMissing: true,
+    });
+    await dirFh.close().catch(() => {});
     return {
       ok: true,
       message: `Pasta "${folderName}" criada.`,
-      createdPath: target.relativePath,
+      createdPath: targetRel,
     };
   }
 
@@ -903,15 +1284,15 @@ export async function runServiceFileAction(
     const targetRel = parent.relativePath
       ? path.posix.join(parent.relativePath, fileName)
       : fileName;
-    const target = resolveSafeServicePath(service, targetRel);
-    if (lstatOptionalSync(target.fullPath)) {
-      throw new RouteError(409, `Já existe um arquivo ou pasta chamado "${fileName}".`);
-    }
-    await fsp.writeFile(target.fullPath, "", "utf8");
+    const opened = await openSafeServiceFileForWrite(service, targetRel, {
+      createParents: true,
+      exclusive: true,
+    });
+    await opened.fh.close().catch(() => {});
     return {
       ok: true,
       message: `Arquivo "${fileName}" criado.`,
-      createdPath: target.relativePath,
+      createdPath: opened.relativePath,
     };
   }
 
@@ -1051,14 +1432,8 @@ export async function runServiceFileAction(
 
     for (const rawSrc of sources) {
       const src = resolveSafeServicePath(service, rawSrc);
-      if (!src.relativePath || !fs.existsSync(src.fullPath)) continue;
-      await collectZipEntriesRecursive(
-        src.fullPath,
-        path.basename(src.fullPath),
-        zipEntries,
-        sizeTracker,
-        maxBytes
-      );
+      if (!src.relativePath) continue;
+      await collectZipEntriesSafe(service, src.relativePath, zipEntries, sizeTracker, maxBytes);
     }
 
     if (zipEntries.length === 0) {
@@ -1066,7 +1441,14 @@ export async function runServiceFileAction(
     }
 
     const zipBuf = buildZipBuffer(zipEntries);
-    await fsp.writeFile(zipTarget.fullPath, zipBuf);
+    const zipOpened = await openSafeServiceFileForWrite(service, zipTarget.relativePath, {
+      createParents: true,
+    });
+    try {
+      await zipOpened.fh.writeFile(zipBuf);
+    } finally {
+      await zipOpened.fh.close().catch(() => {});
+    }
 
     return {
       ok: true,
@@ -1083,7 +1465,7 @@ export async function prepareServiceDownload(
   serviceId: string,
   rawPaths: string[]
 ): Promise<
-  | { mode: "file"; fullPath: string; filename: string }
+  | { mode: "file"; fh: fsp.FileHandle; stat: fs.Stats; filename: string }
   | { mode: "zip"; buffer: Buffer; filename: string }
 > {
   const service = getAppServiceFastMeta(workspaceId, serviceId);
@@ -1094,17 +1476,19 @@ export async function prepareServiceDownload(
   }
 
   if (cleaned.length === 1) {
-    const single = resolveSafeServicePath(service, cleaned[0]);
-    if (!single.relativePath || !fs.existsSync(single.fullPath)) {
-      throw new RouteError(404, "Arquivo não encontrado.");
-    }
-    const stat = await fsp.stat(single.fullPath);
-    if (stat.isFile()) {
+    try {
+      const opened = await openSafeServiceFileForRead(service, cleaned[0]);
       return {
         mode: "file",
-        fullPath: single.fullPath,
-        filename: path.basename(single.fullPath),
+        fh: opened.fh,
+        stat: opened.stat,
+        filename: opened.name,
       };
+    } catch (err: any) {
+      // Se for diretório (status 400), prossegue para compactação ZIP; erros 403/404 propagam
+      if (!(err instanceof RouteError) || err.status !== 400) {
+        throw err;
+      }
     }
   }
 
@@ -1115,14 +1499,8 @@ export async function prepareServiceDownload(
 
   for (const rawP of cleaned) {
     const resolved = resolveSafeServicePath(service, rawP);
-    if (!resolved.relativePath || !fs.existsSync(resolved.fullPath)) continue;
-    await collectZipEntriesRecursive(
-      resolved.fullPath,
-      path.basename(resolved.fullPath),
-      zipEntries,
-      sizeTracker,
-      maxBytes
-    );
+    if (!resolved.relativePath) continue;
+    await collectZipEntriesSafe(service, resolved.relativePath, zipEntries, sizeTracker, maxBytes);
   }
 
   if (zipEntries.length === 0) {

@@ -26,6 +26,8 @@ STARLIGHT_REPO="${STARLIGHT_REPO:-https://github.com/RyanPhpJs/starlight.git}"
 STARLIGHT_BRANCH="${STARLIGHT_BRANCH:-main}"
 PANEL_PORT="${PANEL_PORT:-2053}"
 SSL_DOMAIN="${SSL_DOMAIN:-}"
+TRUSTED_PROXIES="${TRUSTED_PROXIES:-}"
+STARLIGHT_MIGRATE_DOCKER="${STARLIGHT_MIGRATE_DOCKER:-0}"
 
 STARLIGHT_UID=""
 STARLIGHT_HOME=""
@@ -52,9 +54,11 @@ Opções:
   --user <usuario>    Usuário não-root do Docker Rootless (padrão: starlight)
   --repo <url>        URL do repositório Git do Starlight Panel (ou env STARLIGHT_REPO)
   --branch <branch>   Branch Git a instalar (padrão: main)
-  --port <porta>      Porta HTTPS do painel (padrão: 2053)
-  --ssl-domain <host> Domínio/IP adicional para o certificado SSL autoassinado
-  -h, --help          Exibe esta ajuda
+  --port <porta>           Porta HTTPS do painel (padrão: 2053)
+  --ssl-domain <host>      Domínio/IP adicional para o certificado SSL autoassinado
+  --trusted-proxies <list> IPs/CIDRs de proxies reversos confiáveis (ex.: 172.20.0.2)
+  --migrate-docker         Confirma automaticamente a migração de Docker rootful existente
+  -h, --help               Exibe esta ajuda
 
 Exemplo:
   sudo bash install.sh --port 2053
@@ -82,6 +86,14 @@ while [[ $# -gt 0 ]]; do
     --ssl-domain)
       SSL_DOMAIN="${2:-}"
       shift 2
+      ;;
+    --trusted-proxies)
+      TRUSTED_PROXIES="${2:-}"
+      shift 2
+      ;;
+    --migrate-docker)
+      STARLIGHT_MIGRATE_DOCKER="1"
+      shift 1
       ;;
     -h|--help)
       usage
@@ -170,7 +182,83 @@ log_info "Imagem Docker:     ${IMAGE_NAME} (Node 24.22.1)"
 log_info "Porta HTTPS:       ${PANEL_PORT}"
 echo ""
 
-# 2. Instalar pré-requisitos do sistema (incluindo uidmap, slirp4netns, dbus-user-session, setcap)
+# 1.5 Detectar instalação anterior / Docker rootful existente e exigir confirmação explícita
+confirm_existing_installation_migration() {
+  local has_rootful_docker=0
+  local has_prev_panel=0
+  local rootful_containers=""
+
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl is-active --quiet docker.service 2>/dev/null || \
+       systemctl is-active --quiet docker.socket 2>/dev/null || \
+       systemctl is-enabled --quiet docker.service 2>/dev/null || \
+       systemctl is-enabled --quiet docker.socket 2>/dev/null; then
+      has_rootful_docker=1
+    fi
+  fi
+  if [[ -S /var/run/docker.sock ]]; then
+    has_rootful_docker=1
+  fi
+
+  if [[ "$has_rootful_docker" -eq 1 ]] && command -v docker >/dev/null 2>&1 && [[ -S /var/run/docker.sock ]]; then
+    rootful_containers="$(DOCKER_HOST="unix:///var/run/docker.sock" docker ps -a --format '  - {{.Names}} ({{.Image}}) [{{.Status}}]' 2>/dev/null || true)"
+  fi
+
+  if [[ -d "${PANEL_DIR}" && -n "$(ls -A "${PANEL_DIR}" 2>/dev/null || true)" ]]; then
+    has_prev_panel=1
+  fi
+
+  if [[ "$has_rootful_docker" -eq 0 && "$has_prev_panel" -eq 0 ]]; then
+    return 0
+  fi
+
+  echo ""
+  log_warn "=========================================================="
+  log_warn "  INSTALAÇÃO ANTERIOR DETECTADA NESTE SERVIDOR"
+  log_warn "=========================================================="
+  if [[ "$has_rootful_docker" -eq 1 ]]; then
+    log_warn "Foi detectado um daemon Docker tradicional (rootful) ativo/habilitado."
+    log_warn "Prosseguir irá DESATIVAR 'docker.service' e 'docker.socket' do sistema"
+    log_warn "para migrar a operação para Docker Rootless sob o usuário '${STARLIGHT_USER}'."
+    log_warn "Containers/imagens do Docker rootful NÃO serão migrados automaticamente."
+    if [[ -n "$rootful_containers" ]]; then
+      echo ""
+      log_warn "Containers encontrados no Docker rootful atual:"
+      echo "$rootful_containers"
+    fi
+  fi
+  if [[ "$has_prev_panel" -eq 1 ]]; then
+    log_warn "Instalação anterior do painel detectada em ${PANEL_DIR}."
+    log_warn "Os arquivos em conf/, db/, data/ e ${USER_DATA_DIR} serão preservados, mas o código e os containers serão atualizados."
+  fi
+  echo ""
+
+  if [[ "$STARLIGHT_MIGRATE_DOCKER" == "1" ]]; then
+    log_info "Migração confirmada via --migrate-docker / STARLIGHT_MIGRATE_DOCKER=1."
+    return 0
+  fi
+
+  if [[ -t 0 ]]; then
+    local answer=""
+    read -r -p "Deseja confirmar a migração e continuar a instalação? [s/N]: " answer
+    case "$answer" in
+      s|S|sim|SIM|y|Y|yes|YES)
+        log_ok "Migração confirmada pelo usuário."
+        return 0
+        ;;
+      *)
+        log_error "Instalação cancelada pelo usuário. O Docker existente NÃO foi alterado."
+        exit 1
+        ;;
+    esac
+  else
+    log_error "Execução não-interativa detectada com Docker/instalação anterior presente."
+    log_error "Para confirmar a migração e desativar o Docker rootful, execute novamente com --migrate-docker (ou STARLIGHT_MIGRATE_DOCKER=1)."
+    exit 1
+  fi
+}
+
+# 2. Instalar pré-requisitos do sistema (incluindo uidmap, slirp4netns, passt/pasta, dbus-user-session, setcap)
 install_prerequisites() {
   log_info "Verificando dependências básicas e suporte a Docker Rootless..."
   if command -v apt-get >/dev/null 2>&1; then
@@ -190,8 +278,11 @@ install_prerequisites() {
       systemd-container >/dev/null 2>&1 || \
     apt-get install -y --no-install-recommends \
       ca-certificates curl git gnupg openssl uidmap dbus-user-session slirp4netns fuse-overlayfs libcap2-bin >/dev/null
+    # Instala 'passt' (driver pasta) quando disponível para preservação nativa de IP de origem com alta performance
+    apt-get install -y --no-install-recommends passt >/dev/null 2>&1 || true
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y ca-certificates curl git openssl shadow-utils slirp4netns fuse-overlayfs libcap >/dev/null
+    dnf install -y passt >/dev/null 2>&1 || true
   elif command -v yum >/dev/null 2>&1; then
     yum install -y ca-certificates curl git openssl shadow-utils slirp4netns fuse-overlayfs libcap >/dev/null
   elif command -v apk >/dev/null 2>&1; then
@@ -267,9 +358,15 @@ install_docker_rootless() {
     fi
   fi
 
-  # Desativa daemon Docker rootful para que tudo rode isolado sob o daemon Rootless
+  # Desativa daemon Docker rootful (somente após confirmação em confirm_existing_installation_migration)
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now docker.service docker.socket >/dev/null 2>&1 || true
+    if systemctl is-active --quiet docker.service 2>/dev/null || \
+       systemctl is-active --quiet docker.socket 2>/dev/null || \
+       systemctl is-enabled --quiet docker.service 2>/dev/null || \
+       systemctl is-enabled --quiet docker.socket 2>/dev/null; then
+      log_info "Desativando daemon Docker rootful conforme confirmado..."
+      systemctl disable --now docker.service docker.socket >/dev/null 2>&1 || true
+    fi
   fi
 
   # Permite portas 80 e 443 no Docker Rootless (para o Traefik)
@@ -355,9 +452,34 @@ EOF
     chown "${STARLIGHT_USER}:${STARLIGHT_USER}" "$bashrc"
   fi
 
-  # Habilita e inicia o serviço systemd --user do Docker Rootless
+  # Configura driver de rede/portas do RootlessKit para PRESERVAR o IP de origem real dos visitantes em docker run -p
+  local override_dir="${STARLIGHT_HOME}/.config/systemd/user/docker.service.d"
+  local override_file="${override_dir}/override.conf"
+  mkdir -p "$override_dir"
+  if command -v pasta >/dev/null 2>&1; then
+    cat > "$override_file" <<EOF
+[Service]
+# Preserva o IP real de origem em docker run -p usando pasta (passt)
+Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta"
+Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=implicit"
+EOF
+    log_ok "RootlessKit configurado com driver 'pasta' (preservação de IP de origem habilitada)."
+  else
+    cat > "$override_file" <<EOF
+[Service]
+# Preserva o IP real de origem em docker run -p usando slirp4netns (evita SNAT do port driver builtin)
+Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns"
+Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=slirp4netns"
+EOF
+    log_ok "RootlessKit configurado com port driver 'slirp4netns' (preservação de IP de origem habilitada)."
+  fi
+  chown -R "${STARLIGHT_USER}:${STARLIGHT_USER}" "${STARLIGHT_HOME}/.config/systemd"
+
+  # Habilita e reinicia o serviço systemd --user do Docker Rootless para aplicar o override
   run_as_starlight systemctl --user daemon-reload >/dev/null 2>&1 || true
-  run_as_starlight systemctl --user enable --now docker.service >/dev/null 2>&1 || true
+  run_as_starlight systemctl --user enable docker.service >/dev/null 2>&1 || true
+  run_as_starlight systemctl --user restart docker.service >/dev/null 2>&1 || \
+    run_as_starlight systemctl --user start docker.service >/dev/null 2>&1 || true
 
   local tries=0
   until [[ -S "$DOCKER_SOCK" ]] && rdocker info >/dev/null 2>&1; do
@@ -408,7 +530,9 @@ sync_panel_repository() {
     "${PANEL_DIR}/conf/traefik/plugins-local" \
     "${PANEL_DIR}/db" \
     "${PANEL_DIR}/data/lsp" \
-    "${PANEL_DIR}/data/ide-themes"
+    "${PANEL_DIR}/data/ide-themes" \
+    "${PANEL_DIR}/data/ide-sockets" \
+    "${PANEL_DIR}/data/certs"
 
   log_ok "Código do painel pronto em ${PANEL_DIR}."
 }
@@ -542,6 +666,12 @@ build_panel_image() {
     rdocker build -f "${PANEL_DIR}/Dockerfile.ide" -t "$IDE_IMAGE_NAME" "$PANEL_DIR"
     log_ok "Imagem '${IDE_IMAGE_NAME}' criada com sucesso."
   fi
+
+  if [[ -f "${PANEL_DIR}/Dockerfile.theia" ]]; then
+    log_info "Construindo imagem Docker isolada Theia '${THEIA_IMAGE_NAME}'..."
+    rdocker build -f "${PANEL_DIR}/Dockerfile.theia" -t "$THEIA_IMAGE_NAME" "$PANEL_DIR"
+    log_ok "Imagem '${THEIA_IMAGE_NAME}' criada com sucesso."
+  fi
 }
 
 # 9. Iniciar container do painel SEM --privileged, expondo apenas devices de GPU e socket rootless
@@ -569,6 +699,7 @@ start_panel_container() {
     -e "STARLIGHT_IDE_IMAGE=${IDE_IMAGE_NAME}"
     -e "STARLIGHT_THEIA_IMAGE=${THEIA_IMAGE_NAME}"
     -e "PANEL_PORT=${PANEL_PORT}"
+    -e "TRUSTED_PROXIES=${TRUSTED_PROXIES}"
     -v "${DOCKER_SOCK}:${DOCKER_SOCK}"
     -v "${PANEL_DIR}/conf:${PANEL_DIR}/conf"
     -v "${PANEL_DIR}/db:${PANEL_DIR}/db"
@@ -610,6 +741,7 @@ start_panel_container() {
   log_ok "Container '${CONTAINER_NAME}' em execução (sem privilégios, usuário rootless '${STARLIGHT_USER}')!"
 }
 
+confirm_existing_installation_migration
 install_prerequisites
 ensure_starlight_user
 install_docker_rootless

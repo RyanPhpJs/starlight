@@ -29,7 +29,19 @@ export const get = async (req: Request, res: Response) => {
 
     if (prepared.mode === "file") {
       applySafeRawFileHeaders(res, prepared.filename, { forceOctetStream: true });
-      res.sendFile(prepared.fullPath, { dotfiles: "allow" });
+      res.setHeader("Content-Length", String(prepared.stat.size));
+      const stream = prepared.fh.createReadStream({ autoClose: true });
+      res.once("close", () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.on("error", () => {
+        if (!res.headersSent) {
+          res.status(500).json({ ok: false, error: "Erro ao transmitir arquivo." });
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
       return;
     }
 

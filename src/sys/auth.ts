@@ -1,9 +1,12 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import net from "node:net";
 import { promisify } from "node:util";
 import type { Request, Response, NextFunction } from "express";
 import {
   isPanelSetupRequired,
   loadPanelCredentials,
+  PANEL_CONF_PATH,
   savePanelCredentials,
 } from "./config";
 
@@ -226,47 +229,267 @@ export async function applyLoginFakeTimer(startedAtMs: number): Promise<number> 
 const loginAttemptsByIp = new Map<string, number[]>();
 
 function normalizeIp(raw: string): string {
-  const trimmed = (raw || "").trim();
+  let trimmed = (raw || "").trim();
   if (!trimmed) return "unknown";
-  if (trimmed.startsWith("::ffff:")) {
-    return trimmed.slice(7);
+  // Remove colchetes IPv6 (ex.: [::1] ou [2001:db8::1]:443)
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx > 1) {
+      trimmed = trimmed.slice(1, closeIdx);
+    }
   }
-  return trimmed;
+  // Remove zone ID IPv6 (ex.: fe80::1%eth0)
+  const zoneIdx = trimmed.indexOf("%");
+  if (zoneIdx !== -1) {
+    trimmed = trimmed.slice(0, zoneIdx);
+  }
+  if (trimmed.toLowerCase().startsWith("::ffff:")) {
+    const mapped = trimmed.slice(7);
+    if (net.isIP(mapped) === 4) {
+      return mapped;
+    }
+  }
+  return trimmed.toLowerCase();
 }
 
-function isLocalOrPrivateProxyIp(ip: string): boolean {
-  return (
-    ip === "127.0.0.1" ||
-    ip === "::1" ||
-    ip.startsWith("10.") ||
-    ip.startsWith("192.168.") ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(ip)
+// Faixas oficiais de IP da Cloudflare (https://www.cloudflare.com/ips-v4 e /ips-v6)
+const CLOUDFLARE_IPV4_CIDRS: readonly string[] = [
+  "173.245.48.0/20",
+  "103.21.244.0/22",
+  "103.22.200.0/22",
+  "103.31.4.0/22",
+  "141.101.64.0/18",
+  "108.162.192.0/18",
+  "190.93.240.0/20",
+  "188.114.96.0/20",
+  "197.234.240.0/22",
+  "198.41.128.0/17",
+  "162.158.0.0/15",
+  "104.16.0.0/13",
+  "104.24.0.0/14",
+  "172.64.0.0/13",
+  "131.0.72.0/22",
+];
+
+const CLOUDFLARE_IPV6_CIDRS: readonly string[] = [
+  "2400:cb00::/32",
+  "2606:4700::/32",
+  "2803:f800::/32",
+  "2405:b500::/32",
+  "2405:8100::/32",
+  "2a06:98c0::/29",
+  "2c0f:f248::/32",
+];
+
+function ipv4ToBigInt(ip: string): bigint | null {
+  if (net.isIP(ip) !== 4) return null;
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0n;
+  for (const part of parts) {
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    value = (value << 8n) | BigInt(n);
+  }
+  return value;
+}
+
+function ipv6ToBigInt(ip: string): bigint | null {
+  if (net.isIP(ip) !== 6) return null;
+  let normalized = ip.toLowerCase();
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes(".")) {
+    const v4 = ipv4ToBigInt(normalized.slice(lastColon + 1));
+    if (v4 === null) return null;
+    const hi = Number((v4 >> 16n) & 0xffffn).toString(16);
+    const lo = Number(v4 & 0xffffn).toString(16);
+    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 0) return null;
+
+  const groups = [...left, ...Array<string>(Math.max(0, missing)).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+
+  let value = 0n;
+  for (const g of groups) {
+    const parsed = parseInt(g, 16);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 0xffff) return null;
+    value = (value << 16n) | BigInt(parsed);
+  }
+  return value;
+}
+
+export function isIpInCidr(rawIp: string, rawCidr: string): boolean {
+  const ip = normalizeIp(rawIp);
+  const cidr = (rawCidr || "").trim();
+  if (!ip || ip === "unknown" || !cidr) return false;
+
+  const slashIdx = cidr.indexOf("/");
+  const baseIp = normalizeIp(slashIdx === -1 ? cidr : cidr.slice(0, slashIdx));
+  const ipVer = net.isIP(ip);
+  const baseVer = net.isIP(baseIp);
+  if (ipVer === 0 || ipVer !== baseVer) return false;
+
+  const maxBits = ipVer === 4 ? 32 : 128;
+  const prefixLen =
+    slashIdx === -1 ? maxBits : Number.parseInt(cidr.slice(slashIdx + 1).trim(), 10);
+  if (!Number.isInteger(prefixLen) || prefixLen < 0 || prefixLen > maxBits) return false;
+
+  const ipVal = ipVer === 4 ? ipv4ToBigInt(ip) : ipv6ToBigInt(ip);
+  const baseVal = ipVer === 4 ? ipv4ToBigInt(baseIp) : ipv6ToBigInt(baseIp);
+  if (ipVal === null || baseVal === null) return false;
+
+  if (prefixLen === 0) return true;
+  const shift = BigInt(maxBits - prefixLen);
+  return (ipVal >> shift) === (baseVal >> shift);
+}
+
+export function isCloudflareIp(rawIp: string): boolean {
+  const ip = normalizeIp(rawIp);
+  const ver = net.isIP(ip);
+  if (ver === 4) {
+    return CLOUDFLARE_IPV4_CIDRS.some((cidr) => isIpInCidr(ip, cidr));
+  }
+  if (ver === 6) {
+    return CLOUDFLARE_IPV6_CIDRS.some((cidr) => isIpInCidr(ip, cidr));
+  }
+  return false;
+}
+
+function parseTrustedProxiesList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => (typeof item === "string" ? item.trim() : ""))
+      .filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    return raw
+      .split(/[\s,;]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+let cachedConfTrustedProxies: { mtimeMs: number; list: string[] } | null = null;
+
+function readTrustedProxiesFromPanelConf(): string[] {
+  try {
+    const stat = fs.statSync(PANEL_CONF_PATH);
+    if (cachedConfTrustedProxies && cachedConfTrustedProxies.mtimeMs === stat.mtimeMs) {
+      return cachedConfTrustedProxies.list;
+    }
+    const parsed = JSON.parse(fs.readFileSync(PANEL_CONF_PATH, "utf-8")) as Record<string, unknown>;
+    const list = parseTrustedProxiesList(parsed.TRUSTED_PROXIES ?? parsed.trustedProxies);
+    cachedConfTrustedProxies = { mtimeMs: stat.mtimeMs, list };
+    return list;
+  } catch {
+    return [];
+  }
+}
+
+export function getConfiguredTrustedProxies(): string[] {
+  const fromEnv = parseTrustedProxiesList(
+    process.env.TRUSTED_PROXIES || process.env.PANEL_TRUSTED_PROXIES || ""
   );
+  const fromConf = readTrustedProxiesFromPanelConf();
+  return [...fromEnv, ...fromConf];
 }
 
-export function getLoginClientIp(req: Request): string {
-  const socketIp = normalizeIp(req.socket?.remoteAddress || req.ip || "");
+export function isTrustedProxyIp(rawIp: string, trustedProxies?: string[]): boolean {
+  const ip = normalizeIp(rawIp);
+  if (net.isIP(ip) === 0) return false;
+  const list = trustedProxies ?? getConfiguredTrustedProxies();
+  if (list.length === 0) return false;
+  return list.some((entry) => isIpInCidr(ip, entry));
+}
 
-  // Só aceita headers encaminhados quando a conexão TCP direta vem de um proxy local/privado (ex.: Traefik)
-  if (isLocalOrPrivateProxyIp(socketIp)) {
-    const cfIp = req.headers["cf-connecting-ip"];
-    if (typeof cfIp === "string" && cfIp.trim()) {
-      return normalizeIp(cfIp);
+function parseValidHeaderIp(headerVal: string | string[] | undefined): string | null {
+  const raw = Array.isArray(headerVal) ? headerVal[0] : headerVal;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const normalized = normalizeIp(raw);
+  return net.isIP(normalized) !== 0 ? normalized : null;
+}
+
+/**
+ * Determina o IP real do cliente para rate limit de login sem confiar cegamente em
+ * IPs privados/Docker (evitando bypass via CF-Connecting-IP/X-Forwarded-For forjados).
+ *
+ * Regras:
+ * 1. Se a conexão TCP direta vier de um IP oficial da Cloudflare, aceita CF-Connecting-IP.
+ * 2. Se a conexão TCP direta vier de um proxy explicitamente configurado em TRUSTED_PROXIES:
+ *    - Percorre X-Forwarded-For da direita para a esquerda descartando apenas proxies confiáveis.
+ *    - Se o peer imediatamente anterior ao proxy confiável for um IP oficial da Cloudflare,
+ *      aceita CF-Connecting-IP; caso contrário usa o peer real (nunca confia em CF-Connecting-IP
+ *      enviado por um visitante que não passou pela Cloudflare).
+ * 3. Em todos os demais casos (incluindo IPs internos de bridge Docker/Rootless sem proxy
+ *    explicitamente confiável), ignora headers encaminhados e usa socketIp diretamente.
+ */
+export function getLoginClientIp(req: Request, trustedProxiesOverride?: string[]): string {
+  const socketIp = normalizeIp(req.socket?.remoteAddress || req.ip || "");
+  if (!socketIp || socketIp === "unknown") {
+    return "unknown";
+  }
+
+  // Caso 1: Conexão TCP direta de um edge server verificado da Cloudflare
+  if (isCloudflareIp(socketIp)) {
+    const cfIp = parseValidHeaderIp(req.headers["cf-connecting-ip"]);
+    if (cfIp) {
+      return cfIp;
     }
-    const realIp = req.headers["x-real-ip"];
-    if (typeof realIp === "string" && realIp.trim()) {
-      return normalizeIp(realIp);
-    }
-    const xff = req.headers["x-forwarded-for"];
-    if (typeof xff === "string" && xff.trim()) {
-      const first = xff.split(",")[0];
-      if (first && first.trim()) {
-        return normalizeIp(first);
+    return socketIp;
+  }
+
+  // Caso 2: Conexão TCP direta de um proxy explicitamente listado em TRUSTED_PROXIES
+  const trustedList = trustedProxiesOverride ?? getConfiguredTrustedProxies();
+  if (isTrustedProxyIp(socketIp, trustedList)) {
+    const rawXff = Array.isArray(req.headers["x-forwarded-for"])
+      ? req.headers["x-forwarded-for"].join(",")
+      : req.headers["x-forwarded-for"];
+
+    if (typeof rawXff === "string" && rawXff.trim()) {
+      const chain = rawXff
+        .split(",")
+        .map((part) => normalizeIp(part))
+        .filter((ip) => net.isIP(ip) !== 0);
+
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const hop = chain[i];
+        if (isTrustedProxyIp(hop, trustedList)) {
+          continue;
+        }
+        if (isCloudflareIp(hop)) {
+          const cfIp = parseValidHeaderIp(req.headers["cf-connecting-ip"]);
+          if (cfIp) {
+            return cfIp;
+          }
+        }
+        return hop;
       }
     }
+
+    const realIp = parseValidHeaderIp(req.headers["x-real-ip"]);
+    if (realIp) {
+      if (isCloudflareIp(realIp)) {
+        const cfIp = parseValidHeaderIp(req.headers["cf-connecting-ip"]);
+        if (cfIp) {
+          return cfIp;
+        }
+      }
+      return realIp;
+    }
   }
 
-  return socketIp || "unknown";
+  // Caso 3: Conexão direta ou gateway Docker/Rootless sem proxy confiável explícito
+  return socketIp;
 }
 
 function pruneExpiredAttempts(now: number): void {
