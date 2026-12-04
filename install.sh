@@ -550,9 +550,13 @@ EOF
 # Mantém dockerd e bridges no mesmo netns do RootlessKit (detach-netns=false) para o Traefik em
 # --network host alcançar diretamente os IPs de todos os containers sem entrar em cada rede ws_*,
 # preservando o IP real de origem e publicando 80/443 via slirp4netns.
+# Desabilita o mount-sandbox do slirp4netns (mantendo seccomp ativo) porque ele cria um rootfs
+# sem /var, quebrando symlinks /etc/resolv.conf -> /var/run/systemd/resolve/resolv.conf e
+# causando i/o timeout no DNS interno 10.0.2.3:53.
 Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false"
 Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns"
 Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=slirp4netns"
+Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_SLIRP4NETNS_SANDBOX=false"
 Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=-p 0.0.0.0:80:80/tcp -p 0.0.0.0:443:443/tcp"
 EOF
   log_ok "RootlessKit configurado com slirp4netns (preservação de IP real + portas 80/443 para Traefik --network host)."
@@ -710,11 +714,20 @@ setup_traefik() {
     rdocker rm -f "$TRAEFIK_CONTAINER" >/dev/null 2>&1 || true
   fi
 
+  # Com userland-proxy=false no Docker Rootless, 127.0.0.1:<PANEL_PORT> dentro do netns do
+  # RootlessKit não sofre DNAT; usamos o IP direto do container do painel na rede interna
+  # (alcançável diretamente pelo Traefik em --network host) com fallback para tap0 (10.0.2.100).
+  local panel_endpoint_host
+  panel_endpoint_host="$(rdocker inspect -f "{{with index .NetworkSettings.Networks \"${INTERNAL_NETWORK}\"}}{{.IPAddress}}{{end}}" "$CONTAINER_NAME" 2>/dev/null || true)"
+  if [[ -z "$panel_endpoint_host" ]]; then
+    panel_endpoint_host="10.0.2.100"
+  fi
+
   local traefik_args=(
     --providers.docker=true
     --providers.docker.exposedbydefault=false
     --providers.http=true
-    "--providers.http.endpoint=https://127.0.0.1:${PANEL_PORT}/_internal/traefik/tls"
+    "--providers.http.endpoint=https://${panel_endpoint_host}:${PANEL_PORT}/_internal/traefik/tls"
     "--providers.http.headers.X-Starlight-Traefik-Token=${TRAEFIK_TLS_TOKEN}"
     --providers.http.pollinterval=5s
     --providers.http.tls.insecureskipverify=true
@@ -767,6 +780,11 @@ build_panel_image() {
 
 # 9. Iniciar container do painel SEM --privileged, expondo apenas devices de GPU e socket rootless
 start_panel_container() {
+  if ! rdocker network inspect "$INTERNAL_NETWORK" >/dev/null 2>&1; then
+    log_info "Criando rede interna Docker '${INTERNAL_NETWORK}'..."
+    rdocker network create "$INTERNAL_NETWORK" >/dev/null
+  fi
+
   if rdocker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
     log_info "Removendo container anterior '${CONTAINER_NAME}'..."
     rdocker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -840,9 +858,9 @@ ensure_starlight_user
 install_docker_rootless
 sync_panel_repository
 configure_panel_files
-setup_traefik
 build_panel_image
 start_panel_container
+setup_traefik
 
 SERVER_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || echo '127.0.0.1')"
 

@@ -155,18 +155,45 @@ export async function ensureTraefikCloudflarePluginEnabled(): Promise<{
   return { recreated: true, status: nextStatus };
 }
 
+async function resolveTraefikTlsEndpointHost(): Promise<string> {
+  const panelContainer = (process.env.STARLIGHT_PANEL_CONTAINER || "").trim();
+  const panelNetwork = (process.env.STARLIGHT_PANEL_NETWORK || "starlight_internal").trim();
+  if (!panelContainer) {
+    return "127.0.0.1";
+  }
+
+  try {
+    const panelInfo = await docker.getContainer(panelContainer).inspect();
+    const networks = panelInfo?.NetworkSettings?.Networks || {};
+    const preferredIp = networks[panelNetwork]?.IPAddress;
+    if (typeof preferredIp === "string" && preferredIp.trim()) {
+      return preferredIp.trim();
+    }
+    for (const net of Object.values(networks) as Array<{ IPAddress?: string }>) {
+      if (net?.IPAddress && net.IPAddress.trim()) {
+        return net.IPAddress.trim();
+      }
+    }
+  } catch {
+    // Fallback para loopback quando o painel roda diretamente no host (dev)
+  }
+
+  return "127.0.0.1";
+}
+
 /**
  * Garante que o container /traefik rode em `--network host` (alcançando IPs de containers
  * diretamente sem precisar conectar o Traefik em múltiplas redes `ws_*`) e tenha o
  * HTTP Provider interno (`--providers.http`) configurado para consultar `/_internal/traefik/tls`
- * em `127.0.0.1:<port>` sem arquivos dinâmicos em disco.
+ * diretamente no IP do container do painel (ou `127.0.0.1` em dev) sem arquivos dinâmicos em disco.
  */
 export async function ensureTraefikHttpTlsProviderEnabled(
   panelPortOverride?: number
 ): Promise<{ updated: boolean; endpoint: string }> {
   const port = panelPortOverride || loadServerConfig().port;
   const token = ensureTraefikTlsProviderToken();
-  const endpoint = `https://127.0.0.1:${port}${TRAEFIK_TLS_ENDPOINT_PATH}`;
+  const endpointHost = await resolveTraefikTlsEndpointHost();
+  const endpoint = `https://${endpointHost}:${port}${TRAEFIK_TLS_ENDPOINT_PATH}`;
 
   let info: any;
   try {
