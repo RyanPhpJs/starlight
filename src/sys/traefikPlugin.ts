@@ -109,10 +109,13 @@ export async function ensureTraefikCloudflarePluginEnabled(): Promise<{
   const nextBinds = existingBinds.filter((b) => !b.includes(":/plugins-local"));
   nextBinds.push(getExpectedPluginBind());
 
-  const existingNetworkMode = info.HostConfig?.NetworkMode || "bridge";
-  const extraNetworks = Object.keys(info.NetworkSettings?.Networks || {}).filter(
-    (n) => n && n !== existingNetworkMode && n !== "host" && n !== "none"
-  );
+  const existingNetworkMode = info.HostConfig?.NetworkMode || "host";
+  const isHostNet = existingNetworkMode === "host";
+  const extraNetworks = isHostNet
+    ? []
+    : Object.keys(info.NetworkSettings?.Networks || {}).filter(
+        (n) => n && n !== existingNetworkMode && n !== "host" && n !== "none"
+      );
 
   const createOpts: Record<string, any> = {
     name: TRAEFIK_CONTAINER_NAME,
@@ -120,13 +123,13 @@ export async function ensureTraefikCloudflarePluginEnabled(): Promise<{
     Cmd: nextCmd,
     Env: info.Config.Env,
     Labels: info.Config.Labels,
-    ExposedPorts: info.Config.ExposedPorts,
+    ExposedPorts: isHostNet ? undefined : info.Config.ExposedPorts,
     HostConfig: {
       Binds: nextBinds,
       NetworkMode: existingNetworkMode,
       RestartPolicy: info.HostConfig?.RestartPolicy || { Name: "unless-stopped" },
-      PortBindings: info.HostConfig?.PortBindings,
-      ExtraHosts: info.HostConfig?.ExtraHosts,
+      PortBindings: isHostNet ? undefined : info.HostConfig?.PortBindings,
+      ExtraHosts: isHostNet ? undefined : info.HostConfig?.ExtraHosts,
       CapDrop: info.HostConfig?.CapDrop,
       CapAdd: info.HostConfig?.CapAdd,
       SecurityOpt: info.HostConfig?.SecurityOpt,
@@ -153,19 +156,17 @@ export async function ensureTraefikCloudflarePluginEnabled(): Promise<{
 }
 
 /**
- * Garante que o container /traefik tenha o HTTP Provider interno (`--providers.http`)
- * configurado para consultar `/_internal/traefik/tls` no painel (sem arquivos dinâmicos),
- * mantendo todo o roteamento e middlewares via Docker labels.
+ * Garante que o container /traefik rode em `--network host` (alcançando IPs de containers
+ * diretamente sem precisar conectar o Traefik em múltiplas redes `ws_*`) e tenha o
+ * HTTP Provider interno (`--providers.http`) configurado para consultar `/_internal/traefik/tls`
+ * em `127.0.0.1:<port>` sem arquivos dinâmicos em disco.
  */
 export async function ensureTraefikHttpTlsProviderEnabled(
   panelPortOverride?: number
 ): Promise<{ updated: boolean; endpoint: string }> {
   const port = panelPortOverride || loadServerConfig().port;
   const token = ensureTraefikTlsProviderToken();
-  const panelNet = process.env.STARLIGHT_PANEL_NETWORK?.trim() || "";
-  const panelContainerName = process.env.STARLIGHT_PANEL_CONTAINER?.trim() || "starlight";
-  const endpointHost = panelNet ? panelContainerName : "host.docker.internal";
-  const endpoint = `https://${endpointHost}:${port}${TRAEFIK_TLS_ENDPOINT_PATH}`;
+  const endpoint = `https://127.0.0.1:${port}${TRAEFIK_TLS_ENDPOINT_PATH}`;
 
   let info: any;
   try {
@@ -183,26 +184,16 @@ export async function ensureTraefikHttpTlsProviderEnabled(
   ];
 
   const existingCmd: string[] = Array.isArray(info.Config?.Cmd) ? [...info.Config.Cmd] : [];
-  const existingExtraHosts: string[] = Array.isArray(info.HostConfig?.ExtraHosts)
-    ? [...info.HostConfig.ExtraHosts]
-    : [];
-  const existingNetworks = Object.keys(info.NetworkSettings?.Networks || {});
+  const existingNetworkMode = info.HostConfig?.NetworkMode || "";
+  const isHostNet = existingNetworkMode === "host";
 
   const hasAllFlags = desiredFlags.every((flag) => existingCmd.includes(flag));
   const hasLegacyFileProvider = existingCmd.some((arg) =>
     arg.toLowerCase().startsWith("--providers.file")
   );
-  const needsHostGateway =
-    !panelNet && !existingExtraHosts.some((h) => h.startsWith("host.docker.internal:"));
-  const needsPanelNet = Boolean(panelNet) && !existingNetworks.includes(panelNet);
 
-  if (hasAllFlags && !hasLegacyFileProvider && !needsHostGateway && !needsPanelNet) {
+  if (isHostNet && hasAllFlags && !hasLegacyFileProvider) {
     return { updated: false, endpoint };
-  }
-
-  if (hasAllFlags && !hasLegacyFileProvider && !needsHostGateway && needsPanelNet && panelNet) {
-    await docker.getNetwork(panelNet).connect({ Container: TRAEFIK_CONTAINER_NAME }).catch(() => {});
-    return { updated: true, endpoint };
   }
 
   const nextCmd = existingCmd.filter((arg) => {
@@ -215,18 +206,6 @@ export async function ensureTraefikHttpTlsProviderEnabled(
     ? [...info.HostConfig.Binds]
     : [];
   const nextBinds = existingBinds.filter((b) => !b.includes(":/etc/traefik/dynamic"));
-
-  const nextExtraHosts = needsHostGateway
-    ? [...existingExtraHosts, "host.docker.internal:host-gateway"]
-    : existingExtraHosts;
-
-  const existingNetworkMode = info.HostConfig?.NetworkMode || "bridge";
-  const extraNetworks = existingNetworks.filter(
-    (n) => n && n !== existingNetworkMode && n !== "host" && n !== "none"
-  );
-  if (panelNet && panelNet !== existingNetworkMode && !extraNetworks.includes(panelNet)) {
-    extraNetworks.push(panelNet);
-  }
 
   const wasRunning = Boolean(info.State?.Running);
   const container = docker.getContainer(TRAEFIK_CONTAINER_NAME);
@@ -242,13 +221,10 @@ export async function ensureTraefikHttpTlsProviderEnabled(
     Cmd: nextCmd,
     Env: info.Config.Env,
     Labels: info.Config.Labels,
-    ExposedPorts: info.Config.ExposedPorts,
     HostConfig: {
       Binds: nextBinds,
-      NetworkMode: existingNetworkMode,
+      NetworkMode: "host",
       RestartPolicy: info.HostConfig?.RestartPolicy || { Name: "unless-stopped" },
-      PortBindings: info.HostConfig?.PortBindings,
-      ExtraHosts: nextExtraHosts.length > 0 ? nextExtraHosts : undefined,
       CapDrop: info.HostConfig?.CapDrop,
       CapAdd: info.HostConfig?.CapAdd,
       SecurityOpt: info.HostConfig?.SecurityOpt,
@@ -257,10 +233,6 @@ export async function ensureTraefikHttpTlsProviderEnabled(
 
   if (wasRunning) {
     await recreated.start();
-  }
-
-  for (const netName of extraNetworks) {
-    await docker.getNetwork(netName).connect({ Container: TRAEFIK_CONTAINER_NAME }).catch(() => {});
   }
 
   return { updated: true, endpoint };

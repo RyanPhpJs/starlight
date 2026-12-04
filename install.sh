@@ -522,27 +522,39 @@ EOF
     chown "${STARLIGHT_USER}:${STARLIGHT_USER}" "$bashrc"
   fi
 
-  # Configura driver de rede/portas do RootlessKit para PRESERVAR o IP de origem real dos visitantes em docker run -p
+  # Desativa userland-proxy no daemon Rootless para preservar o IP real de origem em TCP
+  local docker_cfg_dir="${STARLIGHT_HOME}/.config/docker"
+  local docker_daemon_json="${docker_cfg_dir}/daemon.json"
+  mkdir -p "$docker_cfg_dir"
+  if [[ ! -f "$docker_daemon_json" ]]; then
+    cat > "$docker_daemon_json" <<EOF
+{
+  "userland-proxy": false
+}
+EOF
+  elif ! grep -q '"userland-proxy"' "$docker_daemon_json" 2>/dev/null; then
+    sed -i 's/^{/{\n  "userland-proxy": false,/' "$docker_daemon_json" 2>/dev/null || true
+  fi
+  chown -R "${STARLIGHT_USER}:${STARLIGHT_USER}" "$docker_cfg_dir"
+
+  # Configura RootlessKit com slirp4netns para:
+  # 1) PRESERVAR o IP real de origem dos visitantes em todas as portas TCP (80, 443 e PANEL_PORT)
+  # 2) Publicar 80/443 no namespace de rede do RootlessKit para o Traefik rodar em `--network host`
+  #    sem precisar ser conectado em cada rede `ws_*` dos serviços.
   local override_dir="${STARLIGHT_HOME}/.config/systemd/user/docker.service.d"
   local override_file="${override_dir}/override.conf"
   mkdir -p "$override_dir"
-  if command -v pasta >/dev/null 2>&1; then
-    cat > "$override_file" <<EOF
+  cat > "$override_file" <<EOF
 [Service]
-# Preserva o IP real de origem em docker run -p usando pasta (passt)
-Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_NET=pasta"
-Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=implicit"
-EOF
-    log_ok "RootlessKit configurado com driver 'pasta' (preservação de IP de origem habilitada)."
-  else
-    cat > "$override_file" <<EOF
-[Service]
-# Preserva o IP real de origem em docker run -p usando slirp4netns (evita SNAT do port driver builtin)
+# Mantém dockerd e bridges no mesmo netns do RootlessKit (detach-netns=false) para o Traefik em
+# --network host alcançar diretamente os IPs de todos os containers sem entrar em cada rede ws_*,
+# preservando o IP real de origem e publicando 80/443 via slirp4netns.
+Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false"
 Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns"
 Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_PORT_DRIVER=slirp4netns"
+Environment="DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=-p 0.0.0.0:80:80/tcp -p 0.0.0.0:443:443/tcp"
 EOF
-    log_ok "RootlessKit configurado com port driver 'slirp4netns' (preservação de IP de origem habilitada)."
-  fi
+  log_ok "RootlessKit configurado com slirp4netns (preservação de IP real + portas 80/443 para Traefik --network host)."
   chown -R "${STARLIGHT_USER}:${STARLIGHT_USER}" "${STARLIGHT_HOME}/.config/systemd"
 
   # Habilita e reinicia o serviço systemd --user do Docker Rootless para aplicar o override
@@ -698,7 +710,7 @@ setup_traefik() {
     --providers.docker=true
     --providers.docker.exposedbydefault=false
     --providers.http=true
-    "--providers.http.endpoint=https://${CONTAINER_NAME}:${PANEL_PORT}/_internal/traefik/tls"
+    "--providers.http.endpoint=https://127.0.0.1:${PANEL_PORT}/_internal/traefik/tls"
     "--providers.http.headers.X-Starlight-Traefik-Token=${TRAEFIK_TLS_TOKEN}"
     --providers.http.pollinterval=5s
     --providers.http.tls.insecureskipverify=true
@@ -712,12 +724,13 @@ setup_traefik() {
     )
   fi
 
+  # Traefik roda em --network host dentro do namespace do RootlessKit:
+  # - Alcança diretamente os IPs das bridges de todos os containers (sem precisar gerenciar múltiplas networks ws_*)
+  # - Recebe tráfego externo nas portas 80/443 via RootlessKit (slirp4netns preservando IP real do visitante)
   rdocker run -d \
     --name "$TRAEFIK_CONTAINER" \
     --restart unless-stopped \
-    --network bridge \
-    -p 80:80 \
-    -p 443:443 \
+    --network host \
     --cap-drop=ALL \
     --cap-add=NET_BIND_SERVICE \
     --security-opt=no-new-privileges:true \
@@ -726,13 +739,7 @@ setup_traefik() {
     traefik:v3 \
     "${traefik_args[@]}" >/dev/null
 
-  # Conecta o Traefik à rede interna do painel (para o HTTP Provider TLS) e às redes de workspaces existentes (ws_*)
-  rdocker network connect "$INTERNAL_NETWORK" "$TRAEFIK_CONTAINER" >/dev/null 2>&1 || true
-  for ws_net in $(rdocker network ls --format '{{.Name}}' | grep '^ws_' || true); do
-    rdocker network connect "$ws_net" "$TRAEFIK_CONTAINER" >/dev/null 2>&1 || true
-  done
-
-  log_ok "Traefik iniciado em Docker Rootless (portas 80/443, 100% Docker labels + HTTP Provider TLS interno, sem arquivos dinâmicos)."
+  log_ok "Traefik iniciado em modo --network host no Docker Rootless (80/443 via RootlessKit slirp4netns, 100% labels + HTTP Provider TLS)."
 }
 
 # 8. Construir imagens Docker customizadas "starlight" e "starlight-ide" (Node 24.22.1)

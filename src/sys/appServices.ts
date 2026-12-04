@@ -634,6 +634,8 @@ function buildTraefikLabels(
   }
 
   const activeMiddlewareNames: string[] = [];
+  let hasEnabledCloudflareRule = false;
+
   for (const rule of record.traefikRules) {
     if (!rule.enabled) continue;
     const mwKey = `sl_${record.id.slice(0, 8)}_${slugifyName(rule.name || rule.id)}`;
@@ -659,9 +661,20 @@ function buildTraefikLabels(
             .map((s) => s.trim())
             .filter(Boolean);
 
-      if (Boolean(rule.config.cloudflare)) {
-        const prefix = `traefik.http.middlewares.${mwKey}.plugin.${TRAEFIK_CF_PLUGIN_NAME}`;
-        labels[`${prefix}.sourceRange`] = rangeList.join(",");
+      const cfEnabled = Boolean(rule.config.cloudflare);
+      if (cfEnabled) {
+        hasEnabledCloudflareRule = true;
+      }
+
+      const prefix = `traefik.http.middlewares.${mwKey}.plugin.${TRAEFIK_CF_PLUGIN_NAME}`;
+      labels[`${prefix}.cloudflareEnabled`] = cfEnabled ? "true" : "false";
+      labels[`${prefix}.sourceRange`] = cfEnabled
+        ? rangeList.join(",")
+        : rangeList.length > 0
+          ? rangeList.join(",")
+          : "127.0.0.1/32";
+
+      if (cfEnabled) {
         labels[`${prefix}.cloudflareApiUrl`] = String(
           rule.config.cloudflareApiUrl || "https://api.cloudflare.com/client/v4/ips"
         );
@@ -669,23 +682,25 @@ function buildTraefikLabels(
         labels[`${prefix}.refreshIntervalSeconds`] = String(
           Number.isFinite(refreshSec) && refreshSec >= 60 ? Math.floor(refreshSec) : 3600
         );
-        const rejectCode = Number(rule.config.rejectStatusCode);
-        labels[`${prefix}.rejectStatusCode`] = String(
-          Number.isFinite(rejectCode) && rejectCode >= 400 && rejectCode <= 599
-            ? Math.floor(rejectCode)
-            : 403
-        );
-        if (rule.config.extraTrustedProxies) {
-          const extra = Array.isArray(rule.config.extraTrustedProxies)
-            ? rule.config.extraTrustedProxies.map((s: any) => String(s || "").trim()).filter(Boolean).join(",")
-            : String(rule.config.extraTrustedProxies).trim();
-          if (extra) {
-            labels[`${prefix}.extraTrustedProxies`] = extra;
-          }
+      }
+
+      const rejectCode = Number(rule.config.rejectStatusCode);
+      labels[`${prefix}.rejectStatusCode`] = String(
+        Number.isFinite(rejectCode) && rejectCode >= 400 && rejectCode <= 599
+          ? Math.floor(rejectCode)
+          : 403
+      );
+
+      if (rule.config.extraTrustedProxies) {
+        const extra = Array.isArray(rule.config.extraTrustedProxies)
+          ? rule.config.extraTrustedProxies
+              .map((s: any) => String(s || "").trim())
+              .filter(Boolean)
+              .join(",")
+          : String(rule.config.extraTrustedProxies).trim();
+        if (extra) {
+          labels[`${prefix}.extraTrustedProxies`] = extra;
         }
-      } else {
-        const range = rangeList.length > 0 ? rangeList.join(",") : "127.0.0.1/32";
-        labels[`traefik.http.middlewares.${mwKey}.ipallowlist.sourcerange`] = range;
       }
     } else if (rule.type === "stripPrefix" && rule.config.prefix) {
       labels[`traefik.http.middlewares.${mwKey}.stripprefix.prefixes`] = String(
@@ -712,6 +727,22 @@ function buildTraefikLabels(
         rule.config.users
       );
     }
+  }
+
+  // Quando a opção Cloudflare NÃO está ativada neste serviço, remove headers CF-Connecting-IP,
+  // True-Client-IP e CF-Pseudo-IPv4 antes de encaminhar ao container, impedindo spoofing de IP.
+  if (!hasEnabledCloudflareRule) {
+    const stripCfMwKey = `sl_${record.id.slice(0, 8)}_strip_cf`;
+    labels[
+      `traefik.http.middlewares.${stripCfMwKey}.headers.customrequestheaders.CF-Connecting-IP`
+    ] = "";
+    labels[
+      `traefik.http.middlewares.${stripCfMwKey}.headers.customrequestheaders.True-Client-IP`
+    ] = "";
+    labels[
+      `traefik.http.middlewares.${stripCfMwKey}.headers.customrequestheaders.CF-Pseudo-IPv4`
+    ] = "";
+    activeMiddlewareNames.unshift(stripCfMwKey);
   }
 
   const baseServiceKey = `sl_svc_${record.id.slice(0, 10)}`;
@@ -1541,10 +1572,10 @@ async function createAndStartAppContainers(
   await fsp.mkdir(record.workDir, { recursive: true });
   await ensureImageAvailable(record.image);
 
-  const usesCloudflarePlugin = record.traefikRules.some(
-    (r) => r.enabled && r.type === "ipAllowList" && Boolean(r.config?.cloudflare)
+  const usesIpAllowListPlugin = record.traefikRules.some(
+    (r) => r.enabled && r.type === "ipAllowList"
   );
-  if (usesCloudflarePlugin) {
+  if (usesIpAllowListPlugin) {
     await ensureTraefikCloudflarePluginEnabled().catch(() => {});
   }
 
