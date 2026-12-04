@@ -380,8 +380,8 @@ net.ipv4.ip_unprivileged_port_start=80
 EOF
   sysctl --system >/dev/null 2>&1 || sysctl -w net.ipv4.ip_unprivileged_port_start=80 >/dev/null 2>&1 || true
 
-  # Remove eventual setcap antigo no rootlesskit (evita conflito com /proc/self/exe e AppArmor userns)
-  # e configura/carrega perfil AppArmor para Ubuntu 24.04+ (apparmor_restrict_unprivileged_userns=1)
+  # Remove eventual setcap antigo no rootlesskit (evita conflito com /proc/self/exe e AppArmor userns),
+  # aplica perfil AppArmor (Ubuntu 24.04+) e valida `rootlesskit true` na prática com fallback seguro.
   configure_rootlesskit_runtime() {
     local candidates=()
     local cmd_rk
@@ -391,12 +391,14 @@ EOF
 
     local seen=" "
     local loaded_any=0
+    local primary_rk=""
     local rk_raw rk_bin aa_name aa_file
     for rk_raw in "${candidates[@]}"; do
       [[ -x "$rk_raw" ]] || continue
       rk_bin="$(readlink -f "$rk_raw" 2>/dev/null || echo "$rk_raw")"
       [[ "$seen" == *" ${rk_bin} "* ]] && continue
       seen="${seen}${rk_bin} "
+      [[ -z "$primary_rk" ]] && primary_rk="$rk_bin"
 
       # Remove file capabilities que bloqueiam fork/exec /proc/self/exe no userns
       if command -v setcap >/dev/null 2>&1; then
@@ -404,6 +406,7 @@ EOF
       fi
 
       if [[ -d /etc/apparmor.d ]]; then
+        mkdir -p /etc/apparmor.d/local
         aa_name="$(echo "$rk_bin" | sed -e 's@^/@@' -e 's@/@.@g')"
         aa_file="/etc/apparmor.d/${aa_name}"
         cat > "$aa_file" <<EOF
@@ -418,15 +421,58 @@ ${rk_bin} flags=(unconfined) {
 }
 EOF
         if command -v apparmor_parser >/dev/null 2>&1; then
-          apparmor_parser -r "$aa_file" >/dev/null 2>&1 || true
+          if apparmor_parser -r "$aa_file" 2>/dev/null; then
+            loaded_any=1
+            log_ok "Perfil AppArmor para rootlesskit carregado (${aa_file})."
+          else
+            log_warn "apparmor_parser falhou ao carregar ${aa_file}; tentando via systemctl/fallback."
+          fi
         fi
-        loaded_any=1
-        log_ok "Perfil AppArmor para rootlesskit aplicado em ${aa_file}."
       fi
     done
 
     if [[ "$loaded_any" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
       systemctl restart apparmor.service >/dev/null 2>&1 || true
+    fi
+
+    # Garante limite de user namespaces habilitado no kernel
+    if [[ -r /proc/sys/user/max_user_namespaces ]]; then
+      local max_un
+      max_un="$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 1)"
+      if [[ "$max_un" == "0" ]]; then
+        log_warn "user.max_user_namespaces=0 detectado — habilitando user namespaces..."
+        grep -q '^user.max_user_namespaces=' /etc/sysctl.d/99-starlight-rootless.conf 2>/dev/null || \
+          echo "user.max_user_namespaces=28633" >> /etc/sysctl.d/99-starlight-rootless.conf
+        sysctl -w user.max_user_namespaces=28633 >/dev/null 2>&1 || true
+      fi
+    fi
+
+    # Testa na prática se rootlesskit consegue criar userns como o usuário não-root
+    if [[ -n "$primary_rk" ]]; then
+      if run_as_starlight "$primary_rk" true >/dev/null 2>&1; then
+        log_ok "Teste prático de RootlessKit (${primary_rk}) passou com sucesso."
+        return 0
+      fi
+
+      # Se ainda falhou e kernel.apparmor_restrict_unprivileged_userns=1 está ativo,
+      # desativa a restrição via sysctl para destravar o Docker Rootless no Ubuntu 24.04+
+      if [[ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] && \
+         [[ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" == "1" ]]; then
+        log_warn "RootlessKit ainda bloqueado por kernel.apparmor_restrict_unprivileged_userns=1. Aplicando sysctl kernel.apparmor_restrict_unprivileged_userns=0..."
+        grep -q '^kernel.apparmor_restrict_unprivileged_userns=' /etc/sysctl.d/99-starlight-rootless.conf 2>/dev/null || \
+          echo "kernel.apparmor_restrict_unprivileged_userns=0" >> /etc/sysctl.d/99-starlight-rootless.conf
+        sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 >/dev/null 2>&1 || true
+      fi
+
+      if run_as_starlight "$primary_rk" true >/dev/null 2>&1; then
+        log_ok "RootlessKit validado com sucesso após ajuste de sysctl."
+      else
+        log_warn "Diagnóstico RootlessKit (falha ao executar '${primary_rk} true' como '${STARLIGHT_USER}'):"
+        log_warn "  getcap: $(getcap "$primary_rk" 2>/dev/null || echo 'nenhum')"
+        log_warn "  apparmor_restrict_unprivileged_userns: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 'N/A')"
+        log_warn "  max_user_namespaces: $(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo 'N/A')"
+        run_as_starlight "$primary_rk" true || true
+      fi
     fi
   }
 
