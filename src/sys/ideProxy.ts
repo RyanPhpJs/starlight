@@ -331,6 +331,12 @@ function extractHostPort(inspectInfo: any): number | null {
   return Number.isInteger(port) && port > 0 ? port : null;
 }
 
+function extractNetworkIp(inspectInfo: any, networkName: string): string | null {
+  if (!networkName) return null;
+  const ip = inspectInfo?.NetworkSettings?.Networks?.[networkName]?.IPAddress;
+  return typeof ip === "string" && ip.trim().length > 0 ? ip.trim() : null;
+}
+
 function waitForIdeHealth(
   upstreamHost: string,
   upstreamPort: number,
@@ -430,10 +436,17 @@ export async function ensureIdeAppContainer(
     const quickInfo = await inspectContainerOptional(cName).catch(() => null);
     if (quickInfo && quickInfo.State?.Running) {
       if (STARLIGHT_PANEL_NETWORK) {
-        return cached;
+        const panelNetIp = extractNetworkIp(quickInfo, STARLIGHT_PANEL_NETWORK);
+        if (panelNetIp) {
+          cached.upstreamHost = panelNetIp;
+          cached.upstreamPort = IDE_INTERNAL_PORT;
+          cached.hostPort = IDE_INTERNAL_PORT;
+          return cached;
+        }
       }
       const port = extractHostPort(quickInfo);
       if (port) {
+        cached.upstreamHost = "127.0.0.1";
         cached.hostPort = port;
         cached.upstreamPort = port;
         return cached;
@@ -489,11 +502,10 @@ export async function ensureIdeAppContainer(
           await docker.getContainer(cName).start();
         }
         const startedInfo = await docker.getContainer(cName).inspect();
-        const usePanelNet =
-          Boolean(STARLIGHT_PANEL_NETWORK) &&
-          Boolean(startedInfo?.NetworkSettings?.Networks?.[STARLIGHT_PANEL_NETWORK]);
+        const panelNetIp = extractNetworkIp(startedInfo, STARLIGHT_PANEL_NETWORK);
+        const usePanelNet = Boolean(panelNetIp);
         const hostPort = extractHostPort(startedInfo);
-        const upstreamHost = usePanelNet ? cName : "127.0.0.1";
+        const upstreamHost = panelNetIp || "127.0.0.1";
         const upstreamPort = usePanelNet ? IDE_INTERNAL_PORT : hostPort || 0;
         if (upstreamPort > 0) {
           await waitForIdeHealth(upstreamHost, upstreamPort, healthTimeoutMs);
@@ -618,10 +630,13 @@ export async function ensureIdeAppContainer(
       : hasWorkspaceNet
         ? spec.networkName
         : "";
+    const shortDnsAlias = `ide-${spec.id.slice(0, 16)}`;
     if (primaryNet) {
       createOpts.NetworkingConfig = {
         EndpointsConfig: {
-          [primaryNet]: {},
+          [primaryNet]: {
+            Aliases: [shortDnsAlias],
+          },
         },
       };
     }
@@ -634,9 +649,11 @@ export async function ensureIdeAppContainer(
     }
 
     const startedInfo = await container.inspect();
+    const panelNetIp = extractNetworkIp(startedInfo, STARLIGHT_PANEL_NETWORK);
+    const usePanelNet = hasPanelNet && Boolean(panelNetIp);
     const hostPort = extractHostPort(startedInfo);
-    const upstreamHost = hasPanelNet ? cName : "127.0.0.1";
-    const upstreamPort = hasPanelNet ? IDE_INTERNAL_PORT : hostPort || 0;
+    const upstreamHost = panelNetIp || "127.0.0.1";
+    const upstreamPort = usePanelNet ? IDE_INTERNAL_PORT : hostPort || 0;
     if (!upstreamPort) {
       await container.remove({ force: true }).catch(() => {});
       throw new RouteError(500, "Falha ao obter porta interna do container da IDE.");
