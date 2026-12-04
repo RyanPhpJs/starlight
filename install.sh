@@ -126,7 +126,8 @@ fi
 
 if [[ -z "$STARLIGHT_REPO" ]]; then
   if [[ -d "$PANEL_DIR/.git" ]]; then
-    STARLIGHT_REPO="$(git -C "$PANEL_DIR" remote get-url origin 2>/dev/null || true)"
+    _safe_panel_dir="$(cd "$PANEL_DIR" 2>/dev/null && pwd -P || echo "${PANEL_DIR%/}")"
+    STARLIGHT_REPO="$(git -c safe.directory="$_safe_panel_dir" -C "$PANEL_DIR" remote get-url origin 2>/dev/null || true)"
   fi
 fi
 
@@ -586,10 +587,13 @@ sync_panel_repository() {
 
   if [[ -d "${PANEL_DIR}/.git" ]]; then
     log_info "Repositório Git já existe em ${PANEL_DIR}. Atualizando branch '${STARLIGHT_BRANCH}'..."
-    git -C "$PANEL_DIR" remote set-url origin "$STARLIGHT_REPO"
-    git -C "$PANEL_DIR" fetch origin "$STARLIGHT_BRANCH"
-    git -C "$PANEL_DIR" checkout "$STARLIGHT_BRANCH"
-    git -C "$PANEL_DIR" pull --ff-only origin "$STARLIGHT_BRANCH" || git -C "$PANEL_DIR" reset --hard "origin/${STARLIGHT_BRANCH}"
+    local safe_panel_dir
+    safe_panel_dir="$(cd "$PANEL_DIR" 2>/dev/null && pwd -P || echo "${PANEL_DIR%/}")"
+    git -c safe.directory="$safe_panel_dir" -C "$PANEL_DIR" remote set-url origin "$STARLIGHT_REPO"
+    git -c safe.directory="$safe_panel_dir" -C "$PANEL_DIR" fetch origin "$STARLIGHT_BRANCH"
+    git -c safe.directory="$safe_panel_dir" -C "$PANEL_DIR" checkout "$STARLIGHT_BRANCH"
+    git -c safe.directory="$safe_panel_dir" -C "$PANEL_DIR" pull --ff-only origin "$STARLIGHT_BRANCH" \
+      || git -c safe.directory="$safe_panel_dir" -C "$PANEL_DIR" reset --hard "origin/${STARLIGHT_BRANCH}"
   else
     if [[ -d "$PANEL_DIR" ]] && [[ -n "$(ls -A "$PANEL_DIR" 2>/dev/null || true)" ]]; then
       log_info "Clonando repositório em diretório temporário e sincronizando em ${PANEL_DIR}..."
