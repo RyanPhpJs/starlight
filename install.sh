@@ -370,7 +370,9 @@ install_docker_rootless() {
     fi
   fi
 
-  # Permite portas 80 e 443 no Docker Rootless (para o Traefik)
+  # Permite portas 80 e 443 no Docker Rootless (para o Traefik) via sysctl
+  # (NÃO usar setcap cap_net_bind_service no rootlesskit: capabilities no binário tornam /proc/self/exe
+  # inacessível dentro do user namespace e causam "fork/exec /proc/self/exe: permission denied")
   log_info "Configurando sysctl para liberar portas 80/443 no Docker Rootless (Traefik)..."
   cat > /etc/sysctl.d/99-starlight-rootless.conf <<EOF
 # Permite que o Docker Rootless (Traefik) faça bind nas portas 80 e 443
@@ -378,34 +380,57 @@ net.ipv4.ip_unprivileged_port_start=80
 EOF
   sysctl --system >/dev/null 2>&1 || sysctl -w net.ipv4.ip_unprivileged_port_start=80 >/dev/null 2>&1 || true
 
-  # Também aplica CAP_NET_BIND_SERVICE no binário rootlesskit como reforço
-  local rootlesskit_bin
-  rootlesskit_bin="$(command -v rootlesskit 2>/dev/null || echo "${STARLIGHT_HOME}/bin/rootlesskit")"
-  if [[ -x "$rootlesskit_bin" ]] && command -v setcap >/dev/null 2>&1; then
-    setcap cap_net_bind_service=ep "$rootlesskit_bin" 2>/dev/null || true
-  fi
+  # Remove eventual setcap antigo no rootlesskit (evita conflito com /proc/self/exe e AppArmor userns)
+  # e configura/carrega perfil AppArmor para Ubuntu 24.04+ (apparmor_restrict_unprivileged_userns=1)
+  configure_rootlesskit_runtime() {
+    local candidates=()
+    local cmd_rk
+    cmd_rk="$(command -v rootlesskit 2>/dev/null || true)"
+    [[ -n "$cmd_rk" ]] && candidates+=("$cmd_rk")
+    candidates+=("/usr/bin/rootlesskit" "${STARLIGHT_HOME}/bin/rootlesskit")
 
-  # Ubuntu 24.04+: garante perfil AppArmor permitindo userns para rootlesskit
-  if [[ -d /etc/apparmor.d && -x "$rootlesskit_bin" ]]; then
-    local aa_name
-    aa_name="$(echo "$rootlesskit_bin" | sed -e 's@^/@@' -e 's@/@.@g')"
-    local aa_file="/etc/apparmor.d/${aa_name}"
-    if [[ ! -f "$aa_file" ]]; then
-      cat > "$aa_file" <<EOF
+    local seen=" "
+    local loaded_any=0
+    local rk_raw rk_bin aa_name aa_file
+    for rk_raw in "${candidates[@]}"; do
+      [[ -x "$rk_raw" ]] || continue
+      rk_bin="$(readlink -f "$rk_raw" 2>/dev/null || echo "$rk_raw")"
+      [[ "$seen" == *" ${rk_bin} "* ]] && continue
+      seen="${seen}${rk_bin} "
+
+      # Remove file capabilities que bloqueiam fork/exec /proc/self/exe no userns
+      if command -v setcap >/dev/null 2>&1; then
+        setcap -r "$rk_bin" >/dev/null 2>&1 || true
+      fi
+
+      if [[ -d /etc/apparmor.d ]]; then
+        aa_name="$(echo "$rk_bin" | sed -e 's@^/@@' -e 's@/@.@g')"
+        aa_file="/etc/apparmor.d/${aa_name}"
+        cat > "$aa_file" <<EOF
+# ref: https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces
 abi <abi/4.0>,
 include <tunables/global>
 
-"${rootlesskit_bin}" flags=(unconfined) {
+${rk_bin} flags=(unconfined) {
   userns,
+
   include if exists <local/${aa_name}>
 }
 EOF
-      systemctl reload apparmor.service >/dev/null 2>&1 || \
-        systemctl restart apparmor.service >/dev/null 2>&1 || \
-        apparmor_parser -r "$aa_file" >/dev/null 2>&1 || true
-      log_ok "Perfil AppArmor para rootlesskit configurado em ${aa_file}."
+        if command -v apparmor_parser >/dev/null 2>&1; then
+          apparmor_parser -r "$aa_file" >/dev/null 2>&1 || true
+        fi
+        loaded_any=1
+        log_ok "Perfil AppArmor para rootlesskit aplicado em ${aa_file}."
+      fi
+    done
+
+    if [[ "$loaded_any" -eq 1 ]] && command -v systemctl >/dev/null 2>&1; then
+      systemctl restart apparmor.service >/dev/null 2>&1 || true
     fi
-  fi
+  }
+
+  configure_rootlesskit_runtime
 
   # Habilita lingering do systemd para manter o Docker Rootless ativo após logout/reboot
   if command -v loginctl >/dev/null 2>&1; then
@@ -435,10 +460,8 @@ EOF
     fi
   fi
 
-  # Reaplica setcap caso o instalador rootless tenha instalado rootlesskit em ~/bin
-  if [[ -x "${STARLIGHT_HOME}/bin/rootlesskit" ]] && command -v setcap >/dev/null 2>&1; then
-    setcap cap_net_bind_service=ep "${STARLIGHT_HOME}/bin/rootlesskit" 2>/dev/null || true
-  fi
+  # Garante AppArmor e ausência de setcap caso o instalador tenha baixado rootlesskit em ~/bin
+  configure_rootlesskit_runtime
 
   # Garante DOCKER_HOST persistido no perfil do usuário starlight
   local bashrc="${STARLIGHT_HOME}/.bashrc"
