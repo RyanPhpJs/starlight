@@ -24,6 +24,7 @@ import {
   type BackupProviderType,
 } from "./globalSettings";
 import { getShutdownAbortSignal } from "./processManager";
+import { extractSafeTarGz } from "./safeTarExtract";
 import {
   assertValidWorkspaceId,
   docker,
@@ -777,41 +778,9 @@ export async function createAppServiceBackup(
 }
 
 async function extractTarGzIntoDir(archiveBuffer: Buffer, targetDir: string): Promise<void> {
-  const tmpArchive = path.join(os.tmpdir(), `sl-restore-${generateUuidV7Compact()}.tar.gz`);
-  await fsp.writeFile(tmpArchive, archiveBuffer);
-
-  try {
-    // Valida entradas do tar contra path traversal antes de extrair
-    const listRes = await execFileAsync("tar", ["-tzf", tmpArchive], {
-      timeout: 30_000,
-      signal: getShutdownAbortSignal(),
-    });
-    for (const entry of (listRes.stdout || "").split("\n")) {
-      const clean = entry.trim();
-      if (!clean) continue;
-      if (clean.startsWith("/") || clean.split("/").includes("..")) {
-        throw new RouteError(
-          400,
-          `Arquivo de backup contém caminho inseguro ("${clean}") e foi bloqueado.`
-        );
-      }
-    }
-
-    await fsp.mkdir(targetDir, { recursive: true });
-    await execFileAsync(
-      "tar",
-      ["-xzf", tmpArchive, "--no-same-owner", "-C", targetDir],
-      { timeout: 180_000, signal: getShutdownAbortSignal() }
-    );
-  } catch (err: any) {
-    if (err instanceof RouteError) throw err;
-    throw new RouteError(
-      400,
-      `Falha ao extrair backup (.tar.gz): ${err?.stderr || err?.message || "arquivo inválido"}`
-    );
-  } finally {
-    await fsp.rm(tmpArchive, { force: true }).catch(() => {});
-  }
+  await extractSafeTarGz(archiveBuffer, targetDir, {
+    signal: getShutdownAbortSignal(),
+  });
 }
 
 export async function restoreAppServiceBackup(
