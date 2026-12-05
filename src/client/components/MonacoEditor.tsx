@@ -660,6 +660,12 @@ export const MonacoEditor = React.forwardRef<MonacoEditorHandle, MonacoEditorPro
             smoothScrolling: false,
             quickSuggestions: true,
             suggestOnTriggerCharacters: true,
+            wordBasedSuggestions: "currentDocument",
+            suggest: {
+              localityBonus: false,
+              snippetsPreventQuickSuggestions: false,
+              showWords: true,
+            },
           });
 
           editor.onDidChangeModelContent(function () {

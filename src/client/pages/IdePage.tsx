@@ -21,6 +21,7 @@ import {
 } from "../components/IdeTerminal";
 import { IdeChatPanel } from "../components/IdeChatPanel";
 import { IdeAcpPanel } from "../components/IdeAcpPanel";
+import { IdeNotesPanel } from "../components/IdeNotesPanel";
 import {
   evaluateFileRecovery,
   loadOpenTabsCache,
@@ -264,6 +265,7 @@ interface CachedTextFile {
 type SidebarTab =
   | "explorer"
   | "search"
+  | "notes"
   | "lsp"
   | "formatting"
   | "chat"
@@ -389,6 +391,19 @@ function ActivityBarIcon(props: { tab: SidebarTab }) {
       <svg {...svgProps}>
         <circle cx="11" cy="11" r="7" />
         <line x1="21" y1="21" x2="16.65" y2="16.65" />
+      </svg>
+    );
+  }
+
+  if (props.tab === "notes") {
+    return (
+      <svg {...svgProps}>
+        <path d="M5 3h11l3 3v15a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z" />
+        <polyline points="16 3 16 6 19 6" />
+        <polyline points="8 11 9.5 12.5 12 10" />
+        <line x1="14" y1="11.5" x2="17" y2="11.5" />
+        <polyline points="8 16 9.5 17.5 12 15" />
+        <line x1="14" y1="16.5" x2="17" y2="16.5" />
       </svg>
     );
   }
@@ -3459,6 +3474,21 @@ export function IdePage(props: IdePageProps) {
             type="button"
             className={
               "ide-activity-btn" +
+              (!sidebarCollapsed && activeSidebarTab === "notes" ? " is-active" : "")
+            }
+            title="Note Block (Tarefas, Blocos e Arquivos de Texto)"
+            aria-label="Note Block"
+            onClick={function () {
+              handleActivityTabClick("notes");
+            }}
+          >
+            <ActivityBarIcon tab="notes" />
+          </button>
+
+          <button
+            type="button"
+            className={
+              "ide-activity-btn" +
               (!sidebarCollapsed && activeSidebarTab === "lsp" ? " is-active" : "")
             }
             title="Servidores LSP Disponíveis"
@@ -3565,7 +3595,9 @@ export function IdePage(props: IdePageProps) {
           "ide-sidebar" +
           (sidebarOpenMobile ? " is-open" : "") +
           (!sidebarCollapsed &&
-          (activeSidebarTab === "chat" || activeSidebarTab === "acp")
+          (activeSidebarTab === "chat" ||
+            activeSidebarTab === "acp" ||
+            activeSidebarTab === "notes")
             ? " is-chat-wide"
             : "")
         }
@@ -4633,6 +4665,14 @@ export function IdePage(props: IdePageProps) {
               )}
             </div>
           </>
+        ) : activeSidebarTab === "notes" ? (
+          <IdeNotesPanel
+            serviceId={service.id}
+            onExportedFile={function () {
+              refreshAllLoadedDirectories();
+            }}
+            onNotice={showNotice}
+          />
         ) : activeSidebarTab === "chat" ? (
           <IdeChatPanel
             serviceId={service.id}
@@ -5079,7 +5119,9 @@ export function IdePage(props: IdePageProps) {
         className={
           "ide-main" +
           (!sidebarCollapsed &&
-          (activeSidebarTab === "chat" || activeSidebarTab === "acp")
+          (activeSidebarTab === "chat" ||
+            activeSidebarTab === "acp" ||
+            activeSidebarTab === "notes")
             ? " is-chat-wide"
             : "")
         }

@@ -68,6 +68,107 @@ function lspSeverityToMonaco(monaco: any, severity?: number): number {
   return monaco.MarkerSeverity.Error;
 }
 
+function isMemberAccessContext(model: any, position: any): boolean {
+  try {
+    var lineContent: string = model.getLineContent(position.lineNumber) || "";
+    var beforeCursor = lineContent.slice(0, Math.max(0, position.column - 1));
+    // Remove o identificador parcial já digitado após o operador (ex: "app.lis" -> "app.")
+    var beforeWord = beforeCursor.replace(/[A-Za-z0-9_$]+$/, "");
+    var trimmed = beforeWord.replace(/\s+$/, "");
+    return (
+      trimmed.endsWith(".") ||
+      trimmed.endsWith("?.") ||
+      trimmed.endsWith("::") ||
+      trimmed.endsWith("->")
+    );
+  } catch (_e) {
+    return false;
+  }
+}
+
+/**
+ * Gera sortText hierárquico para o autocomplete do Monaco:
+ *   !0_ -> Propriedades, métodos, campos, funções e membros reais do objeto (ordem alfabética)
+ *   !1_ -> Classes, interfaces, módulos, tipos e símbolos globais/auto-import (ordem alfabética)
+ *   !2_ -> Palavras-chave (keywords) e itens depreciados (ordem alfabética)
+ *   !3_ -> Snippets (ordem alfabética)
+ *   !4_ -> Sugestões de texto puro / palavras do documento (sempre por último)
+ *
+ * O prefixo '!' (ASCII 33) garante ordenação anterior a qualquer sugestão textual
+ * sem sortText do Monaco (inclusive identificadores iniciados por '$' ou '_').
+ */
+export function buildCompletionSortText(item: any, memberAccess: boolean): string {
+  var labelText =
+    typeof item.label === "string"
+      ? item.label
+      : item.label && typeof item.label.label === "string"
+        ? item.label.label
+        : "";
+  var lowerLabel = labelText.toLowerCase();
+  var kind = typeof item.kind === "number" ? item.kind : 0;
+  var rawSort = typeof item.sortText === "string" ? item.sortText.trim() : "";
+  var isDeprecated =
+    Boolean(item.deprecated) ||
+    (Array.isArray(item.tags) && item.tags.indexOf(1) !== -1);
+
+  // Texto puro (CompletionItemKind.Text = 1) ou sem kind definido vai sempre por último
+  if (kind === 1 || kind === 0) {
+    return "!4_9999_" + lowerLabel;
+  }
+
+  // Snippets (15)
+  if (kind === 15) {
+    return "!3_9999_" + lowerLabel;
+  }
+
+  // Keywords (14)
+  if (kind === 14) {
+    return "!2_9999_" + lowerLabel;
+  }
+
+  // Membros reais de objeto / valores primários:
+  // Method(2), Function(3), Constructor(4), Field(5), Variable(6), Property(10),
+  // EnumMember(20), Constant(21), Event(23)
+  var isMemberKind =
+    kind === 2 ||
+    kind === 3 ||
+    kind === 4 ||
+    kind === 5 ||
+    kind === 6 ||
+    kind === 10 ||
+    kind === 20 ||
+    kind === 21 ||
+    kind === 23;
+
+  // Analisa sortText numérico típico do TypeScript LSP ("11"=membro real, "12"=local, "15"=global, "16"=auto-import, "z..."=baixo)
+  var tier = isMemberKind ? 0 : 1;
+  var rank = "0011";
+
+  if (rawSort) {
+    if (rawSort.charAt(0) === "z" || rawSort.charCodeAt(0) >= 0xfe00) {
+      tier = memberAccess ? 2 : Math.max(tier, 2);
+      rank = "9000";
+    } else if (/^\d+$/.test(rawSort)) {
+      var numRank = parseInt(rawSort, 10);
+      rank = String(numRank).padStart(4, "0");
+      if (numRank >= 15) {
+        // Globais, auto-imports ou sugestões secundárias ficam abaixo das propriedades próprias
+        tier = Math.max(tier, 1);
+      }
+    } else if (rawSort.toLowerCase() !== lowerLabel) {
+      rank = rawSort.toLowerCase().slice(0, 16);
+    }
+  } else if (!isMemberKind) {
+    rank = "0020";
+  }
+
+  if (isDeprecated) {
+    tier = Math.max(tier, 2);
+  }
+
+  return "!" + tier + "_" + rank + "_" + lowerLabel;
+}
+
 function lspCompletionKindToMonaco(monaco: any, kind?: number): number {
   var k = monaco.languages.CompletionItemKind;
   var map: Record<number, number> = {
@@ -491,6 +592,19 @@ export class LanguageClient {
   private disableRedundantBuiltInDiagnostics(monaco: any): void {
     if (!monaco || !monaco.languages) return;
     try {
+      var disabledModeConfig = {
+        completionItems: false,
+        hovers: false,
+        documentSymbols: false,
+        definitions: false,
+        references: false,
+        documentHighlights: false,
+        rename: false,
+        diagnostics: false,
+        signatureHelp: false,
+        codeActions: false,
+        inlayHints: false,
+      };
       if (
         (this.monacoLanguages.indexOf("typescript") !== -1 ||
           this.monacoLanguages.indexOf("javascript") !== -1) &&
@@ -506,6 +620,22 @@ export class LanguageClient {
           noSyntaxValidation: true,
           noSuggestionDiagnostics: true,
         });
+        if (
+          typeof monaco.languages.typescript.typescriptDefaults.setModeConfiguration ===
+          "function"
+        ) {
+          monaco.languages.typescript.typescriptDefaults.setModeConfiguration(
+            disabledModeConfig
+          );
+        }
+        if (
+          typeof monaco.languages.typescript.javascriptDefaults.setModeConfiguration ===
+          "function"
+        ) {
+          monaco.languages.typescript.javascriptDefaults.setModeConfiguration(
+            disabledModeConfig
+          );
+        }
       }
       if (
         (this.monacoLanguages.indexOf("css") !== -1 ||
@@ -516,9 +646,45 @@ export class LanguageClient {
         monaco.languages.css.cssDefaults.setOptions({ validate: false });
         monaco.languages.css.scssDefaults.setOptions({ validate: false });
         monaco.languages.css.lessDefaults.setOptions({ validate: false });
+        var cssMode = {
+          completionItems: false,
+          hovers: false,
+          documentSymbols: false,
+          definitions: false,
+          references: false,
+          documentHighlights: false,
+          rename: false,
+          diagnostics: false,
+        };
+        if (typeof monaco.languages.css.cssDefaults.setModeConfiguration === "function") {
+          monaco.languages.css.cssDefaults.setModeConfiguration(cssMode);
+        }
+        if (typeof monaco.languages.css.scssDefaults.setModeConfiguration === "function") {
+          monaco.languages.css.scssDefaults.setModeConfiguration(cssMode);
+        }
+        if (typeof monaco.languages.css.lessDefaults.setModeConfiguration === "function") {
+          monaco.languages.css.lessDefaults.setModeConfiguration(cssMode);
+        }
       }
       if (this.monacoLanguages.indexOf("json") !== -1 && monaco.languages.json) {
         monaco.languages.json.jsonDefaults.setDiagnosticsOptions({ validate: false });
+        if (typeof monaco.languages.json.jsonDefaults.setModeConfiguration === "function") {
+          monaco.languages.json.jsonDefaults.setModeConfiguration({
+            completionItems: false,
+            hovers: false,
+            documentSymbols: false,
+            diagnostics: false,
+          });
+        }
+      }
+      if (this.monacoLanguages.indexOf("html") !== -1 && monaco.languages.html) {
+        if (typeof monaco.languages.html.htmlDefaults.setModeConfiguration === "function") {
+          monaco.languages.html.htmlDefaults.setModeConfiguration({
+            completionItems: false,
+            hovers: false,
+            documentSymbols: false,
+          });
+        }
       }
     } catch (_e) {
       // ignora se defaults não estiverem disponíveis
@@ -955,7 +1121,7 @@ export class LanguageClient {
         self.disposables.push(
           m.languages.registerCompletionItemProvider(langId, {
             triggerCharacters: [".", ":", "<", '"', "'", "/", "@", "#", "-"],
-            provideCompletionItems: function (model: any, position: any) {
+            provideCompletionItems: function (model: any, position: any, context: any) {
               if (!self.isRunning()) return { suggestions: [] };
               var uri = model.uri.toString();
               if (!self.openDocs[uri]) return { suggestions: [] };
@@ -968,15 +1134,24 @@ export class LanguageClient {
                 position.lineNumber,
                 word.endColumn
               );
+              var memberAccess = isMemberAccessContext(model, position);
+
+              var completionParams: Record<string, any> = {
+                textDocument: { uri: uri },
+                position: {
+                  line: position.lineNumber - 1,
+                  character: position.column - 1,
+                },
+              };
+              if (context && typeof context.triggerKind === "number") {
+                completionParams.context = {
+                  triggerKind: context.triggerKind + 1,
+                  triggerCharacter: context.triggerCharacter || undefined,
+                };
+              }
 
               return self
-                .sendRequest("textDocument/completion", {
-                  textDocument: { uri: uri },
-                  position: {
-                    line: position.lineNumber - 1,
-                    character: position.column - 1,
-                  },
-                })
+                .sendRequest("textDocument/completion", completionParams)
                 .then(function (result) {
                   var rawItems = Array.isArray(result)
                     ? result
@@ -987,7 +1162,14 @@ export class LanguageClient {
                   for (var j = 0; j < rawItems.length; j++) {
                     var item = rawItems[j];
                     if (!item || !item.label) continue;
-                    var insertText = item.insertText || item.label;
+                    var labelStr =
+                      typeof item.label === "string"
+                        ? item.label
+                        : item.label && typeof item.label.label === "string"
+                          ? item.label.label
+                          : "";
+                    if (!labelStr) continue;
+                    var insertText = item.insertText || labelStr;
                     var range = defaultRange;
                     if (item.textEdit) {
                       if (item.textEdit.newText !== undefined) {
@@ -1007,7 +1189,7 @@ export class LanguageClient {
                     }
 
                     suggestions.push({
-                      label: item.label,
+                      label: labelStr,
                       kind: lspCompletionKindToMonaco(m, item.kind),
                       detail: item.detail || undefined,
                       documentation: docValue ? { value: docValue } : undefined,
@@ -1016,8 +1198,9 @@ export class LanguageClient {
                         item.insertTextFormat === 2
                           ? m.languages.CompletionItemInsertTextRule.InsertAsSnippet
                           : undefined,
-                      sortText: item.sortText || undefined,
+                      sortText: buildCompletionSortText(item, memberAccess),
                       filterText: item.filterText || undefined,
+                      preselect: Boolean(item.preselect),
                       range: range,
                     });
                   }
